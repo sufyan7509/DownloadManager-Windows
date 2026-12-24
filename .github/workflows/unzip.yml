@@ -10,11 +10,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Unzip and save the files
+      - name: Unzip, delete the zip and save
         run: |
-          unzip -o "$(ls -t *.zip | head -n 1)"
+          ZIP="$(ls -t *.zip | head -n 1)"
+          unzip -o "$ZIP"
           git config user.name "github-actions"
           git config user.email "github-actions@users.noreply.github.com"
+          git rm -f "$ZIP"
           git add app.py manifest.json background.js content.js make_icon.py
-          git diff --cached --quiet || git commit -m "Unzip source"
+          git commit -m "Unzip source and delete zip"
           git push
