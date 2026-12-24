@@ -1,0 +1,37 @@
+name: Build Windows app
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip the source
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem DownloadManager*.zip | Select-Object -First 1
+          Expand-Archive $zip.FullName -DestinationPath . -Force
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install tools
+        run: pip install "yt-dlp[default]" pyinstaller
+      - name: Get ffmpeg and deno
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip ff
+          Get-ChildItem ff -Recurse -Include ffmpeg.exe,ffprobe.exe | Copy-Item -Destination .
+          Invoke-WebRequest https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip -OutFile deno.zip
+          Expand-Archive deno.zip .
+      - name: Build
+        shell: pwsh
+        run: |
+          pyinstaller --noconsole --name DownloadManager --collect-all yt_dlp_ejs --add-binary "ffmpeg.exe;." --add-binary "ffprobe.exe;." --add-binary "deno.exe;." app.py
+          New-Item -ItemType Directory dist/extension
+          Copy-Item manifest.json,background.js dist/extension
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DownloadManager-Windows
+          path: dist
