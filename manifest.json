@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "My Download Manager",
+  "version": "1.0",
+  "permissions": ["contextMenus", "activeTab"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "action": { "default_title": "Download this page's video" },
+  "background": { "service_worker": "background.js", "scripts": ["background.js"] },
+  "browser_specific_settings": { "gecko": { "id": "mydm@example.com" } }
+}
