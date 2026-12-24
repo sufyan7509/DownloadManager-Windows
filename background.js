@@ -1,21 +1,35 @@
 const api = globalThis.browser || chrome;
 
-async function send(url) {
+async function send(url, file = false, referer = "") {
   let ok = false;
   try {
     const host = new URL(url).hostname;
     const yt = /(^|\.)(youtube\.com|youtu\.be)$/.test(host);
-    const cookies = yt ? await api.cookies.getAll({ domain: "youtube.com" }) : [];
+    const cookies = file ? await api.cookies.getAll({ url })
+      : yt ? await api.cookies.getAll({ domain: "youtube.com" }) : [];
     const r = await fetch("http://127.0.0.1:8765/", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-DM": "1" },
-      body: JSON.stringify({ url, cookies })
+      body: JSON.stringify({ url, cookies, file, referer, agent: navigator.userAgent })
     });
     ok = r.ok;
   } catch (e) {}
   api.action.setBadgeText({ text: ok ? "OK" : "ERR" });
   setTimeout(() => api.action.setBadgeText({ text: "" }), 3000);
+  return ok;
 }
+
+// Take over browser downloads, only if the app accepted the link.
+api.downloads.onCreated.addListener(async (item) => {
+  const url = item.finalUrl || item.url;
+  if (item.state !== "in_progress" || !url.startsWith("http")) return;
+  if (await send(url, true, item.referrer || "")) {
+    try {
+      await api.downloads.cancel(item.id);
+      await api.downloads.erase({ id: item.id });
+    } catch (e) {}
+  }
+});
 
 api.runtime.onInstalled.addListener(() => {
   api.contextMenus.create({

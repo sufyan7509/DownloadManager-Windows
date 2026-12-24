@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "My Download Manager",
-  "version": "2.0",
+  "version": "3.0",
   "permissions": [
     "contextMenus",
     "activeTab",
-    "cookies"
+    "cookies",
+    "downloads"
   ],
   "host_permissions": [
     "<all_urls>"

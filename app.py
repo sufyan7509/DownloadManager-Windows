@@ -1,4 +1,4 @@
-import io, json, os, queue, re, subprocess, sys, tempfile, threading, time, uuid, zipfile
+import json, os, queue, re, sys, tempfile, threading, time, uuid, zipfile
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,10 +49,18 @@ def get_tools(say):
             os.remove(tmp)
 
 
-def segmented(job, stop, say, limit):
+def segmented(job, stop, say, limit, extra):
     """Split a normal file into several connections, with resume."""
     url, n = job["url"], job["connections"]
-    with urlopen(Request(url, headers={**UA, "Range": "bytes=0-0"}), timeout=30) as r:
+    base = {**UA, **{k: v for k, v in (("User-Agent", extra.get("agent")), ("Referer", extra.get("referer"))) if v}}
+
+    def request(headers):
+        req = Request(url, headers=headers)
+        if extra.get("cookie"):
+            req.add_unredirected_header("Cookie", extra["cookie"])
+        return req
+
+    with urlopen(request({**base, "Range": "bytes=0-0"}), timeout=30) as r:
         ranged = r.status == 206
         length = (r.headers.get("Content-Range", "").split("/")[-1] if ranged
                   else r.headers.get("Content-Length", ""))
@@ -74,14 +82,14 @@ def segmented(job, stop, say, limit):
 
     def fetch(i):
         try:
-            headers, have = dict(UA), 0
+            headers, have = dict(base), 0
             if ranged and total:
                 first, last = total * i // n, total * (i + 1) // n - 1
                 have = size(parts[i])
                 if first + have > last:
                     return
                 headers["Range"] = f"bytes={first + have}-{last}"
-            with urlopen(Request(url, headers=headers), timeout=30) as r:
+            with urlopen(request(headers), timeout=30) as r:
                 if "Range" in headers and r.status != 206:
                     raise IOError("Server refused to split the file")
                 with open(parts[i], "ab" if have else "wb") as f:
@@ -177,7 +185,11 @@ class Handler(BaseHTTPRequestHandler):
             length = min(int(self.headers.get("Content-Length", 0)), 500000)
             body = json.loads(self.rfile.read(length))
             assert urlparse(body["url"]).scheme in ("http", "https")
-            incoming.put((body["url"], cookie_text(body.get("cookies", []))))
+            items = body.get("cookies", [])
+            incoming.put((body["url"], {
+                "cookies": cookie_text(items), "file": bool(body.get("file")),
+                "cookie": re.sub(r"[\r\n]", "", "; ".join(f"{c['name']}={c['value']}" for c in items)),
+                "referer": body.get("referer", ""), "agent": body.get("agent", "")}))
         except Exception:
             return self.send_error(400)
         self.send_response(204)
@@ -223,7 +235,7 @@ class App:
                           ("Resume all", lambda: self.resume(self.jobs)),
                           ("Remove", self.remove), ("Open file", self.open_file),
                           ("Open folder", lambda: os.startfile(self.folder)),
-                          ("Save to...", self.choose)):
+                          ("Save to...", self.choose), ("Exit", self.close)):
             ttk.Button(bar, text=text, command=cmd).pack(side="left", padx=2)
 
         cols = ("name", "progress", "speed", "status")
@@ -234,7 +246,10 @@ class App:
         self.table.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.load()
         self.poll()
-        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.protocol("WM_DELETE_WINDOW", root.iconify)
+        self.table.bind("<Double-1>", lambda e: self.details(self.table.focus()))
+        if "--background" in sys.argv:
+            root.iconify()
 
     def combo(self, parent, label, values, default, width):
         ttk.Label(parent, text=label).pack(side="left", padx=(6, 2))
@@ -262,13 +277,84 @@ class App:
         else:
             messagebox.showwarning("Link", "Paste a link that starts with http or https.")
 
-    def add(self, url, cookies=""):
-        job = {"id": uuid.uuid4().hex[:8], "url": url, "quality": self.quality.get(),
-               "connections": int(self.conns.get()), "folder": self.folder}
+    def add(self, url, extra=None, quality=None, folder=None):
+        job = {"id": uuid.uuid4().hex[:8], "url": url, "quality": quality or self.quality.get(), "direct": bool(extra and extra.get("file")),
+               "connections": int(self.conns.get()), "folder": folder or self.folder}
         self.jobs[job["id"]] = job
-        self.cookies[job["id"]] = cookies
+        self.cookies[job["id"]] = extra or {}
         self.table.insert("", "end", iid=job["id"], values=(url, "0%", "", "Paused"))
         self.resume([job["id"]])
+        self.details(job["id"])
+
+    def window(self, title):
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.configure(bg="#1e2430", padx=14, pady=12)
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        win.after(800, lambda: win.winfo_exists() and win.attributes("-topmost", False))
+        return win
+
+    def ask(self, url, extra):
+        win = self.window("New download")
+        ttk.Label(win, text=url[:90]).pack(anchor="w")
+        quality = tk.StringVar(value=self.quality.get())
+        folder = tk.StringVar(value=self.folder)
+        if not extra.get("file"):
+            ttk.Combobox(win, textvariable=quality, values=list(QUALITY), state="readonly").pack(anchor="w", pady=6)
+        ttk.Label(win, textvariable=folder).pack(anchor="w", pady=4)
+        row = ttk.Frame(win)
+        row.pack(fill="x", pady=(8, 0))
+
+        def start():
+            win.destroy()
+            self.add(url, extra, quality.get(), folder.get())
+
+        ttk.Button(row, text="Start download", command=start).pack(side="left")
+        ttk.Button(row, text="Save to...", command=lambda: folder.set(
+            filedialog.askdirectory(parent=win) or folder.get())).pack(side="left", padx=6)
+        ttk.Button(row, text="Cancel", command=win.destroy).pack(side="left")
+
+    def details(self, i):
+        if i not in self.jobs:
+            return
+        win = self.window("Download")
+        name, info = tk.StringVar(), tk.StringVar()
+        ttk.Label(win, textvariable=name, width=60).pack(anchor="w")
+        bar = ttk.Progressbar(win, length=440)
+        bar.pack(pady=8)
+        ttk.Label(win, textvariable=info).pack(anchor="w")
+        row = ttk.Frame(win)
+        row.pack(fill="x", pady=(8, 0))
+
+        def cancel():
+            self.pause([i])
+            win.destroy()
+
+        for text, cmd in (("Pause", lambda: self.pause([i])), ("Resume", lambda: self.resume([i])),
+                          ("Stop and close", cancel), ("Open file", lambda: self.open_path(i)),
+                          ("Open folder", lambda: os.startfile(self.jobs[i]["folder"])),
+                          ("Hide", win.destroy)):
+            ttk.Button(row, text=text, command=cmd).pack(side="left", padx=2)
+
+        def refresh():
+            if not win.winfo_exists():
+                return
+            if i not in self.jobs:
+                return win.destroy()
+            title, progress, speed, status = self.table.item(i, "values")
+            name.set(str(title)[:70])
+            info.set(f"{status}   {progress}   {speed}")
+            number = str(progress).rstrip("%")
+            bar["value"] = float(number) if number.replace(".", "").isdigit() else 0
+            win.after(400, refresh)
+
+        refresh()
+
+    def open_path(self, i):
+        path = self.jobs[i].get("file")
+        if self.table.set(i, "status") == "Done" and path and os.path.exists(path):
+            os.startfile(path)
 
     def resume(self, ids):
         for i in list(ids):
@@ -295,9 +381,7 @@ class App:
 
     def open_file(self):
         for i in self.table.selection():
-            path = self.jobs[i].get("file")
-            if self.table.set(i, "status") == "Done" and path and os.path.exists(path):
-                os.startfile(path)
+            self.open_path(i)
 
     def work(self, i, stop, limit):
         job = self.jobs.get(i)
@@ -310,10 +394,11 @@ class App:
                 if stop.is_set():
                     raise Paused()
                 say("Starting")
-                if os.path.splitext(urlparse(job["url"]).path)[1].lower() in FILES:
-                    segmented(job, stop, say, limit)
+                extra = self.cookies.get(i, {})
+                if job.get("direct") or os.path.splitext(urlparse(job["url"]).path)[1].lower() in FILES:
+                    segmented(job, stop, say, limit, extra)
                 else:
-                    video(job, stop, say, limit, self.cookies.get(i, ""))
+                    video(job, stop, say, limit, extra.get("cookies", ""))
                 say("Done", progress="100%")
             except Paused:
                 say("Paused")
@@ -323,9 +408,7 @@ class App:
 
     def poll(self):
         while not incoming.empty():
-            self.add(*incoming.get())
-            self.root.deiconify()
-            self.root.lift()
+            self.ask(*incoming.get())
         while not events.empty():
             i, data = events.get()
             if i is None:
@@ -355,21 +438,6 @@ class App:
         self.root.destroy()
 
 
-def shortcut():
-    mark = os.path.join(DATA, "shortcut.txt")
-    if not getattr(sys, "frozen", False):
-        return
-    if os.path.exists(mark) and open(mark, encoding="utf-8").read() == sys.executable:
-        return
-    exe = sys.executable.replace("'", "''")
-    cmd = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut("
-           "[Environment]::GetFolderPath('Desktop')+'\\My Download Manager.lnk');"
-           f"$s.TargetPath='{exe}';$s.Save()")
-    if subprocess.run(["powershell", "-NoProfile", "-Command", cmd], creationflags=0x08000000).returncode == 0:
-        with open(mark, "w", encoding="utf-8") as f:
-            f.write(sys.executable)
-
-
 if __name__ == "__main__":
     root = tk.Tk()
     try:
@@ -378,6 +446,5 @@ if __name__ == "__main__":
         messagebox.showerror("Error", "The app is already open.")
         sys.exit()
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    threading.Thread(target=shortcut, daemon=True).start()
     App(root)
     root.mainloop()
