@@ -19,10 +19,10 @@ jobs:
         shell: pwsh
         run: |
           python make_icon.py
-          pyinstaller --onefile --noconsole --name DownloadManager --icon icon.ico --collect-all yt_dlp_ejs app.py
-          New-Item -ItemType Directory dist/extension
-          Copy-Item manifest.json,background.js,content.js dist/extension
+          pyinstaller --onedir --noconsole --name DownloadManager --icon icon.ico --collect-all yt_dlp_ejs app.py
+          choco install innosetup --version=6.3.3 --allow-downgrade -y
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" setup.iss
       - uses: actions/upload-artifact@v4
         with:
           name: DownloadManager-Windows
-          path: dist
+          path: Output/DownloadManager-Setup.exe
