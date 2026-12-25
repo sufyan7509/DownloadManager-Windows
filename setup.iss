@@ -1,9 +1,9 @@
-#ifndef Ver
-  #define Ver "4.0"
+#ifndef MyVersion
+  #define MyVersion "4.0"
 #endif
 [Setup]
 AppName=My Download Manager
-AppVersion={#Ver}
+AppVersion={#MyVersion}
 DefaultDirName={autopf}\My Download Manager
 DefaultGroupName=My Download Manager
 PrivilegesRequired=lowest
