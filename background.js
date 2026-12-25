@@ -49,3 +49,7 @@ api.action.onClicked.addListener(async (tab) => {
 });
 
 api.runtime.onMessage.addListener((msg) => { send(msg.url); });
+
+// Tell the app the extension is installed.
+fetch("http://127.0.0.1:8765/", { headers: { "X-DM": "1" } }).catch(() => {});
+api.runtime.onStartup.addListener(() => {});

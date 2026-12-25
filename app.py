@@ -1,4 +1,4 @@
-import json, os, queue, re, sys, tempfile, threading, time, uuid, zipfile
+import glob, json, os, queue, re, sys, tempfile, threading, time, uuid, zipfile
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -109,6 +109,9 @@ def segmented(job, stop, say, limit, extra):
     while any(t.is_alive() for t in threads):
         time.sleep(0.5)
         done, now = sum(map(size, parts)), time.time()
+        job["live"] = {"done": done, "total": total, "server": urlparse(url).hostname,
+                       "split": ranged, "parts": [[size(p), (total * (k + 1) // n - total * k // n)
+                       if total else 0] for k, p in enumerate(parts)]}
         say("Downloading", os.path.basename(job["file"]),
             f"{done * 100 / total:.0f}%" if total else "?",
             f"{(done - last_done) / (now - last_time) / 1048576:.1f} MB/s")
@@ -135,6 +138,9 @@ def video(job, stop, say, limit, cookies):
         if stop.is_set():
             raise yt_dlp.utils.DownloadCancelled()
         if d["status"] == "downloading":
+            job["temp"] = d.get("filename")
+            job["live"] = {"done": d.get("downloaded_bytes", 0), "server": "Video site", "split": False,
+                           "total": int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0), "parts": []}
             total = d.get("total_bytes") or d.get("total_bytes_estimate")
             say("Downloading", os.path.basename(d.get("filename", "")),
                 f"{d.get('downloaded_bytes', 0) * 100 / total:.0f}%" if total else "?",
@@ -178,6 +184,16 @@ def cookie_text(items):
 
 
 class Handler(BaseHTTPRequestHandler):
+    seen = os.path.exists(os.path.join(DATA, "extension.ok"))
+
+    def do_GET(self):
+        if self.headers.get("Host") != f"127.0.0.1:{PORT}" or self.headers.get("X-DM") != "1":
+            return self.send_error(403)
+        Handler.seen = True
+        open(os.path.join(DATA, "extension.ok"), "w").close()
+        self.send_response(204)
+        self.end_headers()
+
     def do_POST(self):
         if self.headers.get("Host") != f"127.0.0.1:{PORT}" or self.headers.get("X-DM") != "1":
             return self.send_error(403)
@@ -204,15 +220,19 @@ class App:
         self.root = root
         root.title("My Download Manager")
         root.geometry("920x480")
-        root.configure(bg="#1e2430")
+        root.configure(bg="#0f1220")
         style = ttk.Style()
         style.theme_use("clam")
-        style.configure(".", background="#1e2430", foreground="white", font=("Segoe UI", 10))
-        style.configure("TButton", background="#2f6fed", padding=6, borderwidth=0)
-        style.map("TButton", background=[("active", "#4a85ff")])
-        style.configure("Treeview", background="#282f3f", fieldbackground="#282f3f", rowheight=28)
-        style.configure("TEntry", foreground="black")
+        style.configure(".", background="#0f1220", foreground="#e8ebf5", font=("Segoe UI", 10),
+                        bordercolor="#0f1220", lightcolor="#0f1220", darkcolor="#0f1220")
+        style.configure("TButton", background="#232946", padding=(12, 7), borderwidth=0)
+        style.map("TButton", background=[("active", "#6c5ce7")])
+        style.configure("Treeview", background="#171b2e", fieldbackground="#171b2e", rowheight=34, borderwidth=0)
+        style.map("Treeview", background=[("selected", "#6c5ce7")])
+        style.configure("Treeview.Heading", background="#232946", relief="flat", padding=6)
+        style.configure("TEntry", foreground="black", padding=6)
         style.configure("TCombobox", foreground="black")
+        style.configure("Horizontal.TProgressbar", background="#00d2a0", troughcolor="#232946", thickness=12)
         self.jobs, self.stops, self.threads, self.cookies = {}, {}, {}, {}
         self.folder = os.path.join(os.path.expanduser("~"), "Downloads")
         self.slots = threading.Semaphore(3)
@@ -244,7 +264,25 @@ class App:
             self.table.heading(col, text=col.title())
             self.table.column(col, width=width)
         self.table.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        foot = ttk.Frame(root, padding=(10, 0, 10, 8))
+        foot.pack(fill="x", side="bottom", before=self.table)
+        self.view = tk.StringVar(value="All")
+        for name in ("All", "Active", "Done"):
+            ttk.Radiobutton(foot, text=name, value=name, variable=self.view).pack(side="left", padx=6)
+        self.total = ttk.Label(foot)
+        self.total.pack(side="right")
+        self.banner = ttk.Button(foot, text="⚠ Browser extension not connected. Set up", command=self.setup)
+        self.menu = tk.Menu(root, tearoff=0, bg="#232946", fg="white", activebackground="#6c5ce7")
+        for text, cmd in (("Details", lambda: self.details(self.table.focus())),
+                          ("Open file", self.open_file), ("Pause", lambda: self.pause(self.table.selection())),
+                          ("Resume", lambda: self.resume(self.table.selection())),
+                          ("Download again", self.again), ("Copy link", self.copy_link),
+                          ("Remove from history", self.remove), ("Delete file from PC", self.delete_file)):
+            self.menu.add_command(label=text, command=cmd)
+        self.table.bind("<Button-3>", self.popup)
         self.load()
+        self.order = []
+        self.tick()
         self.poll()
         root.protocol("WM_DELETE_WINDOW", root.iconify)
         self.table.bind("<Double-1>", lambda e: self.details(self.table.focus()))
@@ -286,10 +324,84 @@ class App:
         self.resume([job["id"]])
         self.details(job["id"])
 
+    def popup(self, event):
+        row = self.table.identify_row(event.y)
+        if row:
+            if row not in self.table.selection():
+                self.table.selection_set(row)
+            self.table.focus(row)
+            self.menu.tk_popup(event.x_root, event.y_root)
+
+    def tick(self):
+        view, speed = self.view.get(), 0.0
+        for index, i in enumerate(self.jobs):
+            status = self.table.set(i, "status")
+            if view == "All" or (status == "Done") == (view == "Done"):
+                self.table.reattach(i, "", index)
+            else:
+                self.table.detach(i)
+            if status == "Downloading":
+                speed += float((self.table.set(i, "speed") or "0").split()[0])
+        self.total.config(text=f"{len(self.jobs)} downloads  •  ↓ {speed:.1f} MB/s")
+        if Handler.seen:
+            self.banner.pack_forget()
+        else:
+            self.banner.pack(side="left", padx=20)
+        self.root.after(700, self.tick)
+
+    def setup(self):
+        folder = os.path.join(os.path.dirname(sys.executable), "extension")
+        self.root.clipboard_clear()
+        self.root.clipboard_append(folder)
+        messagebox.showinfo("Add the extension", "1. Open chrome://extensions (or opera://extensions)\n"
+                            "2. Turn on Developer mode\n3. Click Load unpacked\n"
+                            "4. Paste the folder path (already copied) and choose it")
+
+    def copy_link(self):
+        self.root.clipboard_clear()
+        self.root.clipboard_append("\n".join(self.jobs[i]["url"] for i in self.table.selection()))
+
+    def again(self):
+        for i in self.table.selection():
+            job = self.jobs[i]
+            self.add(job["url"], {"file": job.get("direct")}, job["quality"], job["folder"])
+
+    def delete_file(self):
+        ids = list(self.table.selection())
+        if any(i in self.threads and self.threads[i].is_alive() for i in ids):
+            return messagebox.showwarning("Delete", "Pause the download first.")
+        if not ids or not messagebox.askyesno("Delete", "Permanently delete the downloaded file(s)?"):
+            return
+        for i in ids:
+            job = self.jobs[i]
+            paths = []
+            if job.get("file"):
+                paths += [job["file"]] + glob.glob(glob.escape(f"{job['file']}.{i}.part") + "*")
+            if job.get("temp"):
+                paths += [job["temp"], job["temp"] + ".part"]
+            try:
+                for path in paths:
+                    if os.path.isfile(path):
+                        os.remove(path)
+            except OSError as e:
+                messagebox.showerror("Delete", str(e))
+                continue
+            self.table.delete(i)
+            del self.jobs[i]
+
     def window(self, title):
         win = tk.Toplevel(self.root)
         win.title(title)
-        win.configure(bg="#1e2430", padx=14, pady=12)
+        win.configure(bg="#0f1220", padx=18, pady=16)
+        win.attributes("-alpha", 0.0)
+
+        def fade(a=0.0):
+            if win.winfo_exists():
+                win.attributes("-alpha", min(a, 1.0))
+                if a < 1:
+                    win.after(20, fade, a + 0.1)
+
+        fade()
         win.resizable(False, False)
         win.attributes("-topmost", True)
         win.after(800, lambda: win.winfo_exists() and win.attributes("-topmost", False))
@@ -318,24 +430,23 @@ class App:
     def details(self, i):
         if i not in self.jobs:
             return
-        win = self.window("Download")
+        win = self.window("Download details")
         name, info = tk.StringVar(), tk.StringVar()
-        ttk.Label(win, textvariable=name, width=60).pack(anchor="w")
-        bar = ttk.Progressbar(win, length=440)
-        bar.pack(pady=8)
-        ttk.Label(win, textvariable=info).pack(anchor="w")
+        ttk.Label(win, textvariable=name, width=62, font=("Segoe UI", 12, "bold")).pack(anchor="w")
+        bar = ttk.Progressbar(win, length=460)
+        bar.pack(pady=10, fill="x")
+        ttk.Label(win, textvariable=info, justify="left").pack(anchor="w")
+        ttk.Label(win, text="Connections").pack(anchor="w", pady=(8, 2))
+        canvas = tk.Canvas(win, width=460, height=66, bg="#171b2e", highlightthickness=0)
+        canvas.pack()
         row = ttk.Frame(win)
-        row.pack(fill="x", pady=(8, 0))
-
-        def cancel():
-            self.pause([i])
-            win.destroy()
-
+        row.pack(fill="x", pady=(10, 0))
         for text, cmd in (("Pause", lambda: self.pause([i])), ("Resume", lambda: self.resume([i])),
-                          ("Stop and close", cancel), ("Open file", lambda: self.open_path(i)),
+                          ("Open file", lambda: self.open_path(i)),
                           ("Open folder", lambda: os.startfile(self.jobs[i]["folder"])),
                           ("Hide", win.destroy)):
             ttk.Button(row, text=text, command=cmd).pack(side="left", padx=2)
+        mb = lambda b: f"{b / 1048576:.1f} MB"
 
         def refresh():
             if not win.winfo_exists():
@@ -343,11 +454,27 @@ class App:
             if i not in self.jobs:
                 return win.destroy()
             title, progress, speed, status = self.table.item(i, "values")
-            name.set(str(title)[:70])
-            info.set(f"{status}   {progress}   {speed}")
-            number = str(progress).rstrip("%")
-            bar["value"] = float(number) if number.replace(".", "").isdigit() else 0
-            win.after(400, refresh)
+            live = self.jobs[i].get("live", {})
+            done, total = live.get("done", 0), live.get("total", 0)
+            rate = float(str(speed).split()[0]) * 1048576 if speed else 0
+            eta = f"{int((total - done) / rate)} s" if rate and total > done else "-"
+            name.set(str(title)[:60])
+            info.set(f"Status: {status}    Speed: {speed or '-'}    Time left: {eta}\n"
+                     f"Received: {mb(done)} of {mb(total) if total else 'unknown'}\n"
+                     f"Server: {live.get('server', '-')}    Resume/split: {'yes' if live.get('split') else 'not shown'}")
+            try:
+                goal = float(str(progress).rstrip("%"))
+            except ValueError:
+                goal = 0
+            bar["value"] += (goal - bar["value"]) * 0.2
+            canvas.delete("all")
+            parts = live.get("parts", [])
+            for k, (have, size) in enumerate(parts):
+                x = k * 460 / len(parts)
+                height = 46 * min(have / size, 1) if size else 0
+                canvas.create_rectangle(x + 3, 48 - height, x + 460 / len(parts) - 3, 48, fill="#00d2a0", width=0)
+                canvas.create_text(x + 230 / len(parts), 58, text=str(k + 1), fill="#8b93b8")
+            win.after(100, refresh)
 
         refresh()
 
