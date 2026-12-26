@@ -1,4 +1,4 @@
-import glob, json, os, queue, re, sys, tempfile, threading, time, uuid, zipfile
+import glob, shutil, json, os, queue, re, sys, tempfile, threading, time, uuid, zipfile
 import tkinter as tk
 from tkinter import filedialog, messagebox
 import customtkinter as ctk
@@ -27,6 +27,18 @@ ROOT = os.path.join(os.path.expanduser("~"), "Downloads", "MY DM")
 KINDS = {"Videos": ".mp4 .mkv .avi .mov .webm .flv", "Images": ".jpg .jpeg .png .gif .webp .bmp .svg",
          "Music": ".mp3 .wav .m4a .flac .aac .ogg"}
 tool_lock = threading.Lock()
+
+
+def fmt_speed(b):
+    return f"{b / 1048576:.1f} MB/s" if b >= 1048576 else f"{b / 1024:.0f} KB/s"
+
+
+def speed_bytes(text):
+    try:
+        value, unit = str(text).split()
+        return float(value) * (1048576 if unit.startswith("MB") else 1024)
+    except ValueError:
+        return 0.0
 
 
 class Paused(Exception):
@@ -122,7 +134,7 @@ def segmented(job, stop, say, limit, extra):
                        if total else 0] for k, p in enumerate(parts)]}
         say("Downloading", os.path.basename(job["file"]),
             f"{done * 100 / total:.0f}%" if total else "?",
-            f"{(done - last_done) / (now - last_time) / 1048576:.1f} MB/s")
+            fmt_speed((done - last_done) / (now - last_time)))
         last_done, last_time = done, now
     if stop.is_set():
         raise Paused()
@@ -152,7 +164,7 @@ def video(job, stop, say, limit, cookies):
             total = d.get("total_bytes") or d.get("total_bytes_estimate")
             say("Downloading", os.path.basename(d.get("filename", "")),
                 f"{d.get('downloaded_bytes', 0) * 100 / total:.0f}%" if total else "?",
-                f"{(d.get('speed') or 0) / 1048576:.1f} MB/s")
+                fmt_speed(d.get('speed') or 0))
 
     opts = {"format": QUALITY[job["quality"]], "progress_hooks": [hook], "noplaylist": True,
             "outtmpl": os.path.join(job["folder"], "%(title).120s [%(id).40s] " + job["quality"] + ".%(ext)s"),
@@ -309,21 +321,50 @@ def check_update(manual=False):
     threading.Thread(target=run, daemon=True).start()
 
 
+def fetch_update(link):
+    """Download the setup file, continuing a partial copy after any error."""
+    name = "MyDM-" + re.sub(r"\W", "_", link)[-60:]
+    path = os.path.join(DATA, name)
+    part = path + ".part"
+    if os.path.exists(path):
+        return path
+    for attempt in range(6):
+        try:
+            have = os.path.getsize(part) if os.path.exists(part) else 0
+            headers = {**UA, "Range": f"bytes={have}-"}
+            with urlopen(Request(link, headers=headers), timeout=30) as r:
+                if r.status != 206:
+                    have = 0
+                length = int(r.headers.get("Content-Length") or 0)
+                total = have + length if length else 0
+                with open(part, "ab" if have else "wb") as f:
+                    done = have
+                    while chunk := r.read(65536):
+                        f.write(chunk)
+                        done += len(chunk)
+                        ui.put(("progress", done, total))
+            if total and done != total:
+                raise IOError("Connection lost")
+            os.replace(part, path)
+            return path
+        except Exception as e:
+            if getattr(e, "code", 0) == 416:  # saved part is not usable
+                os.remove(part)
+            if attempt == 5:
+                raise
+            time.sleep(3)
+
+
 def install_update(app, link):
     def run():
         try:
-            path = os.path.join(tempfile.gettempdir(), "DownloadManager-Setup.exe")
-            with urlopen(Request(link, headers=UA), timeout=60) as r, open(path, "wb") as f:
-                total, done = int(r.headers.get("Content-Length") or 0), 0
-                while chunk := r.read(65536):
-                    f.write(chunk)
-                    done += len(chunk)
-                    ui.put(("progress", done, total))
-            if total and done != total:
-                raise IOError("The download was incomplete")
-            ui.put(("run", path))
+            ready = fetch_update(link)
+            setup = os.path.join(tempfile.gettempdir(), "DownloadManager-Setup.exe")
+            shutil.copyfile(ready, setup)
+            os.remove(ready)
+            ui.put(("run", setup))
         except Exception as e:
-            ui.put(("failed", f"Update failed: {e}"))
+            ui.put(("failed", f"Update failed: {e}\nThe downloaded part is saved. Try again to continue."))
 
     if getattr(app, "update_window", None) and app.update_window.winfo_exists():
         return app.update_window.lift()  # already downloading
@@ -588,7 +629,7 @@ class App(Extras):
         i = uuid.uuid4().hex[:8]
         self.jobs[i] = {"id": i, "url": url, "quality": quality or self.quality.get(),
                         "direct": bool(extra and extra.get("file")), "connections": int(self.conns.get()),
-                        "folder": folder or self.folder, "name": url[:80], "status": "Paused", "progress": "0%"}
+                        "folder": folder or self.folder, "name": url[:80], "added": time.strftime("%d %b %Y, %H:%M"), "status": "Paused", "progress": "0%"}
         self.extras[i] = extra or {}
         self.card(i)
         self.arrange()
@@ -706,7 +747,7 @@ class App(Extras):
         job = self.jobs[i]
         live = job.get("live", {})
         done, total = live.get("done", 0), live.get("total", 0)
-        rate = number(job.get("speed", "")) * 1048576 if job["status"] == "Downloading" else 0
+        rate = speed_bytes(job.get("speed", "")) if job["status"] == "Downloading" else 0
         size = f"{done / 1048576:.0f} of {total / 1048576:.0f} MB" if total else ""
         left = f"{int((total - done) / rate)} s left" if rate and total > done else ""
         return size, left
@@ -732,33 +773,49 @@ class App(Extras):
         if i not in self.jobs:
             return
         win = self.window("Downloading")
-        title, name = self.label(win, size=22), self.label(win, size=14)
-        where = self.label(win, color=MUTED)
-        bar = ctk.CTkProgressBar(win, width=464, height=14, progress_color=ACCENT, fg_color=TRACK)
+        body = ctk.CTkScrollableFrame(win, width=500, height=580, fg_color=BG)
+        body.pack(fill="both", expand=True)
+        title, name = self.label(body, size=22), self.label(body, size=14)
+        bar = ctk.CTkProgressBar(body, width=464, height=14, progress_color=ACCENT, fg_color=TRACK)
         bar.set(0)
         bar.pack(padx=18, pady=10)
-        grid = ctk.CTkFrame(win, fg_color="transparent")
+        grid = ctk.CTkFrame(body, fg_color="transparent")
         grid.pack(padx=14)
-        values = []
-        for k, text in enumerate(("File size", "Downloaded", "Speed", "Time left")):
-            box = ctk.CTkFrame(grid, fg_color=CARD, corner_radius=8, width=228)
-            box.grid(row=k // 2, column=k % 2, padx=4, pady=4, sticky="nsew")
-            ctk.CTkLabel(box, text=text, text_color=MUTED, width=204, anchor="w").pack(padx=12, pady=(6, 0))
-            values.append(ctk.CTkLabel(box, text="-", font=("Segoe UI", 14, "bold"), width=204, anchor="w"))
-            values[-1].pack(padx=12, pady=(0, 6))
-        count = self.label(win, color=MUTED)
-        canvas = tk.Canvas(win, width=464, height=28, bg=BG, highlightthickness=0)
+        fields = ("Status", "File size", "Downloaded", "Remaining", "Speed", "Average speed", "Time left",
+                  "Time spent", "File type", "Category / quality", "Server", "Resume support", "Added", "Source")
+        values = {}
+        for k, text in enumerate(fields):
+            box = ctk.CTkFrame(grid, fg_color=CARD, corner_radius=8)
+            box.grid(row=k // 2, column=k % 2, padx=4, pady=3, sticky="nsew")
+            ctk.CTkLabel(box, text=text, text_color=MUTED, width=204, anchor="w", height=18).pack(padx=12, pady=(5, 0))
+            values[text] = ctk.CTkLabel(box, text="-", font=("Segoe UI", 13, "bold"), width=204,
+                                        anchor="w", height=20)
+            values[text].pack(padx=12, pady=(0, 5))
+        where, link = self.label(body, color=MUTED), self.label(body, color=MUTED)
+        count = self.label(body, size=14)
+        canvas = tk.Canvas(body, width=464, height=28, bg=BG, highlightthickness=0)
         canvas.pack(padx=18)
+        each = self.label(body, color=MUTED)
         after = ctk.BooleanVar(value=self.jobs[i].get("open_after", False))
-        ctk.CTkCheckBox(win, text="Open file when finished", variable=after, fg_color=ACCENT,
+        ctk.CTkCheckBox(body, text="Open file when finished", variable=after, fg_color=ACCENT,
                         command=lambda: i in self.jobs and self.jobs[i].update(open_after=after.get())
                         ).pack(anchor="w", padx=18, pady=10)
         row = ctk.CTkFrame(win, fg_color="transparent")
-        row.pack(anchor="e", padx=18, pady=(0, 16))
-        self.button(row, "Cancel", lambda: self.cancel(i, win)).pack(side="left", padx=4)
-        self.button(row, "Hide", win.destroy).pack(side="left", padx=4)
-        action = self.button(row, "Pause", lambda: i in self.jobs and self.toggle(i), 110, ACCENT)
-        action.pack(side="left", padx=4)
+        row.pack(padx=12, pady=10)
+
+        def copy():
+            if i in self.jobs:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(self.jobs[i]["url"])
+
+        for text, cmd in (("Cancel", lambda: self.cancel(i, win)), ("Copy link", copy),
+                          ("Open folder", lambda: i in self.jobs and os.startfile(self.jobs[i]["folder"])),
+                          ("Hide", win.destroy)):
+            self.button(row, text, cmd, 100).pack(side="left", padx=3)
+        action = self.button(row, "Pause", lambda: i in self.jobs and self.toggle(i), 100, ACCENT)
+        action.pack(side="left", padx=3)
+        mb = lambda b: f"{b / 1048576:.2f} MB"
+        clock = lambda t: time.strftime("%H:%M:%S", time.gmtime(t))
 
         def refresh():
             if not win.winfo_exists():
@@ -767,26 +824,45 @@ class App(Extras):
                 return win.destroy()
             job = self.jobs[i]
             live = job.get("live", {})
-            done, total = live.get("done", 0), live.get("total", 0)
+            done, total, parts = live.get("done", 0), live.get("total", 0), live.get("parts", [])
+            spent = job.get("elapsed", 0)
+            rate = speed_bytes(job.get("speed", "")) if job["status"] == "Downloading" else 0
+            host = urlparse(job["url"]).hostname or "-"
+            ext = os.path.splitext(job.get("file") or job.get("temp") or job["name"])[1].lstrip(".").upper()
+            direct = bool(parts)
+            info = {"Status": job["status"], "File size": mb(total) if total else "Unknown",
+                    "Downloaded": f"{mb(done)} ({job['progress']})",
+                    "Remaining": mb(max(total - done, 0)) if total else "-",
+                    "Speed": job.get("speed") or "-",
+                    "Average speed": fmt_speed(done / spent) if spent > 1 else "-",
+                    "Time left": clock((total - done) / rate) if rate and total > done else "-",
+                    "Time spent": clock(spent), "File type": ext or "-",
+                    "Category / quality": "File" if direct or job.get("direct") else job["quality"],
+                    "Server": live.get("server", "-"),
+                    "Resume support": ("Yes" if live.get("split") else "No") if direct else "Site dependent",
+                    "Added": job.get("added", "-"), "Source": host}
+            for key, text in info.items():
+                values[key].configure(text=str(text)[:30])
             title.configure(text=f"{job['status']} {job['progress']}")
-            name.configure(text=job["name"][:60])
-            where.configure(text=f"{urlparse(job['url']).hostname} · Saving to {job['folder']}")
+            name.configure(text=job["name"][:120])
+            where.configure(text=f"Saving to: {job.get('file') or job['folder']}")
+            link.configure(text=f"Link: {job['url'][:160]}")
             goal = number(job["progress"]) / 100
             bar.set(bar.get() + (goal - bar.get()) * 0.3)
-            for item, text in zip(values, (f"{total / 1048576:.0f} MB" if total else "-",
-                                           f"{done / 1048576:.0f} MB ({job['progress']})",
-                                           job.get("speed") or "-", self.summary(i)[1] or "-")):
-                item.configure(text=text)
-            parts = live.get("parts", [])
             count.configure(text=f"{len(parts)} connections" if parts else "Single stream")
             action.configure(text="Resume" if job["status"] in ("Paused", "Failed") else "Pause")
             canvas.delete("all")
+            lines = []
             for k, (have, size) in enumerate(parts):
                 x, width = k * 464 / len(parts), 464 / len(parts)
+                share = min(have / size, 1) if size else 0
                 canvas.create_rectangle(x, 0, x + width - 3, 28, fill=TRACK, width=0)
-                if size:
-                    canvas.create_rectangle(x, 0, x + (width - 3) * min(have / size, 1), 28, fill=ACCENT, width=0)
-            win.after(150, refresh)
+                if share:
+                    canvas.create_rectangle(x, 0, x + (width - 3) * share, 28, fill=ACCENT, width=0)
+                state = "finished" if share >= 1 else "receiving" if rate else "waiting"
+                lines.append(f"#{k + 1}:  {mb(have)} of {mb(size) if size else '?'}  ({share * 100:.0f}%)  {state}")
+            each.configure(text="\n".join(lines))
+            win.after(250, refresh)
 
         refresh()
 
@@ -852,7 +928,11 @@ class App(Extras):
 
     def animate(self):
         speed, active = 0.0, 0
+        now_time = time.time()
+        step, self.last_tick = min(now_time - getattr(self, "last_tick", now_time), 1), now_time
         for i, job in self.jobs.items():
+            if job["status"] == "Downloading":
+                job["elapsed"] = job.get("elapsed", 0) + step
             c, status = self.cards[i], job["status"]
             goal, now = number(job["progress"]) / 100, c["bar"].get()
             c["bar"].set(now + (goal - now) * 0.25)
@@ -864,8 +944,8 @@ class App(Extras):
             c["action"].configure(text="Open folder" if status == "Done" else
                                   "Resume" if status in ("Paused", "Failed") else "Pause")
             if status == "Downloading":
-                speed, active = speed + number(job.get("speed", "")), active + 1
-        self.total.configure(text=f"{active} active · Total speed {speed:.1f} MB/s")
+                speed, active = speed + speed_bytes(job.get("speed", "")), active + 1
+        self.total.configure(text=f"{active} active · Total speed {fmt_speed(speed)}")
         self.root.after(120, self.animate)
 
     def load(self):
