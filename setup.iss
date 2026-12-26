@@ -29,3 +29,11 @@ Name: "{userstartup}\My Download Manager"; Filename: "{app}\DownloadManager.exe"
 
 [Run]
 Filename: "{app}\DownloadManager.exe"; Description: "Open My Download Manager"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var R: Integer;
+begin
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM DownloadManager.exe', '', SW_HIDE, ewWaitUntilTerminated, R);
+  Result := '';
+end;

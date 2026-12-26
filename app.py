@@ -1,6 +1,7 @@
 import glob, json, os, queue, re, sys, tempfile, threading, time, uuid, zipfile
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import filedialog, messagebox
+import customtkinter as ctk
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, unquote
 from urllib.request import Request, urlopen
@@ -215,87 +216,134 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+BG, CARD, ACCENT, GREEN, MUTED = "#0b0e17", "#161b2c", "#7c5cff", "#21d4a3", "#8b93b0"
+
+
+def number(text):
+    try:
+        return float(str(text).split()[0].rstrip("%"))
+    except (ValueError, IndexError):
+        return 0.0
+
+
 class App:
     def __init__(self, root):
         self.root = root
         root.title("My Download Manager")
-        root.geometry("920x480")
-        root.configure(bg="#0f1220")
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure(".", background="#0f1220", foreground="#e8ebf5", font=("Segoe UI", 10),
-                        bordercolor="#0f1220", lightcolor="#0f1220", darkcolor="#0f1220")
-        style.configure("TButton", background="#232946", padding=(12, 7), borderwidth=0)
-        style.map("TButton", background=[("active", "#6c5ce7")])
-        style.configure("Treeview", background="#171b2e", fieldbackground="#171b2e", rowheight=34, borderwidth=0)
-        style.map("Treeview", background=[("selected", "#6c5ce7")])
-        style.configure("Treeview.Heading", background="#232946", relief="flat", padding=6)
-        style.configure("TEntry", foreground="black", padding=6)
-        style.configure("TCombobox", foreground="black")
-        style.configure("Horizontal.TProgressbar", background="#00d2a0", troughcolor="#232946", thickness=12)
-        self.jobs, self.stops, self.threads, self.cookies = {}, {}, {}, {}
+        root.geometry("980x620")
+        root.configure(fg_color=BG)
+        self.jobs, self.stops, self.threads, self.extras, self.cards = {}, {}, {}, {}, {}
         self.folder = os.path.join(os.path.expanduser("~"), "Downloads")
         self.slots = threading.Semaphore(3)
+        self.guide_window = None
 
-        top = ttk.Frame(root, padding=8)
-        top.pack(fill="x")
-        self.entry = ttk.Entry(top)
-        self.entry.pack(side="left", fill="x", expand=True)
-        ttk.Button(top, text="Paste", command=self.paste).pack(side="left", padx=4)
-        self.quality = self.combo(top, "Quality", list(QUALITY), "Best", 10)
-        self.conns = self.combo(top, "Connections", ["1", "4", "8", "16"], "8", 3)
-        self.speed = self.combo(top, "Limit MB/s", ["None", "0.5", "1", "2", "5"], "None", 5)
-        ttk.Button(top, text="Download", command=self.add_typed).pack(side="left", padx=4)
-
-        bar = ttk.Frame(root, padding=(8, 0, 8, 8))
-        bar.pack(fill="x")
-        for text, cmd in (("Pause", lambda: self.pause(self.table.selection())),
-                          ("Resume", lambda: self.resume(self.table.selection())),
-                          ("Pause all", lambda: self.pause(self.jobs)),
-                          ("Resume all", lambda: self.resume(self.jobs)),
-                          ("Remove", self.remove), ("Open file", self.open_file),
-                          ("Open folder", lambda: os.startfile(self.folder)),
-                          ("Save to...", self.choose), ("Exit", self.close)):
-            ttk.Button(bar, text=text, command=cmd).pack(side="left", padx=2)
-
-        cols = ("name", "progress", "speed", "status")
-        self.table = ttk.Treeview(root, columns=cols, show="headings")
-        for col, width in zip(cols, (500, 90, 110, 170)):
-            self.table.heading(col, text=col.title())
-            self.table.column(col, width=width)
-        self.table.pack(fill="both", expand=True, padx=8, pady=(0, 8))
-        foot = ttk.Frame(root, padding=(10, 0, 10, 8))
-        foot.pack(fill="x", side="bottom", before=self.table)
-        self.view = tk.StringVar(value="All")
+        side = ctk.CTkFrame(root, width=190, fg_color=CARD, corner_radius=0)
+        side.pack(side="left", fill="y")
+        ctk.CTkLabel(side, text="⬇ MyDM", font=("Segoe UI", 24, "bold"), text_color=ACCENT).pack(pady=20, padx=24)
+        self.view = ctk.StringVar(value="All")
         for name in ("All", "Active", "Done"):
-            ttk.Radiobutton(foot, text=name, value=name, variable=self.view).pack(side="left", padx=6)
-        self.total = ttk.Label(foot)
-        self.total.pack(side="right")
-        self.banner = ttk.Button(foot, text="⚠ Browser extension not connected. Set up", command=self.setup)
-        self.menu = tk.Menu(root, tearoff=0, bg="#232946", fg="white", activebackground="#6c5ce7")
-        for text, cmd in (("Details", lambda: self.details(self.table.focus())),
-                          ("Open file", self.open_file), ("Pause", lambda: self.pause(self.table.selection())),
-                          ("Resume", lambda: self.resume(self.table.selection())),
-                          ("Download again", self.again), ("Copy link", self.copy_link),
-                          ("Remove from history", self.remove), ("Delete file from PC", self.delete_file)):
-            self.menu.add_command(label=text, command=cmd)
-        self.table.bind("<Button-3>", self.popup)
+            ctk.CTkRadioButton(side, text=name, value=name, variable=self.view, fg_color=ACCENT,
+                               command=self.arrange).pack(anchor="w", padx=28, pady=8)
+        for text, cmd in (("Pause all", lambda: [self.pause(i) for i in self.jobs]),
+                          ("Resume all", lambda: [self.resume(i) for i in self.jobs]),
+                          ("Save folder", self.choose), ("Browser extension", self.guide),
+                          ("Exit", self.close)):
+            self.button(side, text, cmd, 150).pack(pady=5, padx=16)
+        self.total = ctk.CTkLabel(side, text="", text_color=MUTED)
+        self.total.pack(side="bottom", pady=14)
+
+        top = ctk.CTkFrame(root, fg_color="transparent")
+        top.pack(fill="x", padx=16, pady=(16, 6))
+        self.entry = ctk.CTkEntry(top, placeholder_text="Paste a link here", height=42, corner_radius=21)
+        self.entry.pack(side="left", fill="x", expand=True)
+        self.button(top, "Paste", self.paste, 70).pack(side="left", padx=6)
+        self.button(top, "Download", self.add_typed, 100, ACCENT).pack(side="left")
+        row = ctk.CTkFrame(root, fg_color="transparent")
+        row.pack(fill="x", padx=16)
+        self.quality = self.option(row, "Quality", list(QUALITY), "Best")
+        self.conns = self.option(row, "Connections", ["1", "4", "8", "16"], "8")
+        self.speed = self.option(row, "Limit MB/s", ["None", "0.5", "1", "2", "5"], "None")
+        self.list = ctk.CTkScrollableFrame(root, fg_color="transparent")
+        self.list.pack(fill="both", expand=True, padx=8, pady=8)
+
         self.load()
-        self.order = []
-        self.tick()
+        self.arrange()
         self.poll()
+        self.animate()
         root.protocol("WM_DELETE_WINDOW", root.iconify)
-        self.table.bind("<Double-1>", lambda e: self.details(self.table.focus()))
         if "--background" in sys.argv:
             root.iconify()
+        elif not Handler.seen:
+            root.after(900, self.guide)
 
-    def combo(self, parent, label, values, default, width):
-        ttk.Label(parent, text=label).pack(side="left", padx=(6, 2))
-        box = ttk.Combobox(parent, values=values, width=width, state="readonly")
-        box.set(default)
-        box.pack(side="left")
-        return box
+    def button(self, parent, text, command, width=90, color="#242b45"):
+        return ctk.CTkButton(parent, text=text, command=command, width=width, height=34,
+                             corner_radius=17, fg_color=color, hover_color=ACCENT)
 
+    def option(self, parent, label, values, default):
+        ctk.CTkLabel(parent, text=label, text_color=MUTED).pack(side="left", padx=(8, 4))
+        value = ctk.StringVar(value=default)
+        ctk.CTkOptionMenu(parent, values=values, variable=value, width=90, fg_color=CARD,
+                          button_color=ACCENT).pack(side="left")
+        return value
+
+    def window(self, title):
+        win = ctk.CTkToplevel(self.root)
+        win.title(title)
+        win.configure(fg_color=BG)
+        win.resizable(False, False)
+        win.attributes("-topmost", True)
+        win.after(900, lambda: win.winfo_exists() and win.attributes("-topmost", False))
+        return win
+
+    def label(self, parent, text="", size=13, color="white"):
+        item = ctk.CTkLabel(parent, text=text, font=("Segoe UI", size), text_color=color,
+                            justify="left", anchor="w", wraplength=480)
+        item.pack(fill="x", padx=18, pady=3)
+        return item
+
+    # ---------- extension guide ----------
+    def guide(self):
+        if self.guide_window and self.guide_window.winfo_exists():
+            return self.guide_window.lift()
+        win = self.guide_window = self.window("Add the browser extension")
+        folder = os.path.join(os.path.dirname(sys.executable), "extension")
+        self.label(win, "Enable the extension", 20)
+        steps = self.label(win, "Choose your browser.", color=MUTED)
+        status = self.label(win)
+
+        def pick(exe, address):
+            self.root.clipboard_clear()
+            self.root.clipboard_append(address)
+            try:
+                os.startfile(exe)
+                os.startfile(folder)
+            except OSError:
+                messagebox.showwarning("Browser", "Could not open it. Open your browser yourself.", parent=win)
+            if exe == "firefox.exe":
+                rest = "Click 'Load Temporary Add-on' and choose manifest.json in this folder:"
+            else:
+                rest = "Turn on Developer mode, click 'Load unpacked' and select this folder:"
+            steps.configure(text=f"1. In the browser, paste in the address bar and press Enter (copied):\n{address}\n"
+                                 f"2. {rest}\n{folder}\n3. Make sure the extension is enabled.")
+
+        row = ctk.CTkFrame(win, fg_color="transparent")
+        row.pack(padx=18, pady=12)
+        for name, exe, address in (("Chrome", "chrome.exe", "chrome://extensions"),
+                                   ("Edge", "msedge.exe", "edge://extensions"),
+                                   ("Opera", "opera.exe", "opera://extensions"),
+                                   ("Firefox", "firefox.exe", "about:debugging#/runtime/this-firefox")):
+            self.button(row, name, lambda e=exe, a=address: pick(e, a), 100).pack(side="left", padx=4)
+
+        def watch():
+            if win.winfo_exists():
+                status.configure(text="✅ Extension connected" if Handler.seen else "⏳ Waiting for the extension...",
+                                 text_color=GREEN if Handler.seen else MUTED)
+                win.after(700, watch)
+
+        watch()
+
+    # ---------- adding and controlling ----------
     def paste(self):
         try:
             text = self.root.clipboard_get()
@@ -315,137 +363,142 @@ class App:
         else:
             messagebox.showwarning("Link", "Paste a link that starts with http or https.")
 
-    def add(self, url, extra=None, quality=None, folder=None):
-        job = {"id": uuid.uuid4().hex[:8], "url": url, "quality": quality or self.quality.get(), "direct": bool(extra and extra.get("file")),
-               "connections": int(self.conns.get()), "folder": folder or self.folder}
-        self.jobs[job["id"]] = job
-        self.cookies[job["id"]] = extra or {}
-        self.table.insert("", "end", iid=job["id"], values=(url, "0%", "", "Paused"))
-        self.resume([job["id"]])
-        self.details(job["id"])
-
-    def popup(self, event):
-        row = self.table.identify_row(event.y)
-        if row:
-            if row not in self.table.selection():
-                self.table.selection_set(row)
-            self.table.focus(row)
-            self.menu.tk_popup(event.x_root, event.y_root)
-
-    def tick(self):
-        view, speed = self.view.get(), 0.0
-        for index, i in enumerate(self.jobs):
-            status = self.table.set(i, "status")
-            if view == "All" or (status == "Done") == (view == "Done"):
-                self.table.reattach(i, "", index)
-            else:
-                self.table.detach(i)
-            if status == "Downloading":
-                speed += float((self.table.set(i, "speed") or "0").split()[0])
-        self.total.config(text=f"{len(self.jobs)} downloads  •  ↓ {speed:.1f} MB/s")
-        if Handler.seen:
-            self.banner.pack_forget()
-        else:
-            self.banner.pack(side="left", padx=20)
-        self.root.after(700, self.tick)
-
-    def setup(self):
-        folder = os.path.join(os.path.dirname(sys.executable), "extension")
-        self.root.clipboard_clear()
-        self.root.clipboard_append(folder)
-        messagebox.showinfo("Add the extension", "1. Open chrome://extensions (or opera://extensions)\n"
-                            "2. Turn on Developer mode\n3. Click Load unpacked\n"
-                            "4. Paste the folder path (already copied) and choose it")
-
-    def copy_link(self):
-        self.root.clipboard_clear()
-        self.root.clipboard_append("\n".join(self.jobs[i]["url"] for i in self.table.selection()))
-
-    def again(self):
-        for i in self.table.selection():
-            job = self.jobs[i]
-            self.add(job["url"], {"file": job.get("direct")}, job["quality"], job["folder"])
-
-    def delete_file(self):
-        ids = list(self.table.selection())
-        if any(i in self.threads and self.threads[i].is_alive() for i in ids):
-            return messagebox.showwarning("Delete", "Pause the download first.")
-        if not ids or not messagebox.askyesno("Delete", "Permanently delete the downloaded file(s)?"):
-            return
-        for i in ids:
-            job = self.jobs[i]
-            paths = []
-            if job.get("file"):
-                paths += [job["file"]] + glob.glob(glob.escape(f"{job['file']}.{i}.part") + "*")
-            if job.get("temp"):
-                paths += [job["temp"], job["temp"] + ".part"]
-            try:
-                for path in paths:
-                    if os.path.isfile(path):
-                        os.remove(path)
-            except OSError as e:
-                messagebox.showerror("Delete", str(e))
-                continue
-            self.table.delete(i)
-            del self.jobs[i]
-
-    def window(self, title):
-        win = tk.Toplevel(self.root)
-        win.title(title)
-        win.configure(bg="#0f1220", padx=18, pady=16)
-        win.attributes("-alpha", 0.0)
-
-        def fade(a=0.0):
-            if win.winfo_exists():
-                win.attributes("-alpha", min(a, 1.0))
-                if a < 1:
-                    win.after(20, fade, a + 0.1)
-
-        fade()
-        win.resizable(False, False)
-        win.attributes("-topmost", True)
-        win.after(800, lambda: win.winfo_exists() and win.attributes("-topmost", False))
-        return win
-
     def ask(self, url, extra):
         win = self.window("New download")
-        ttk.Label(win, text=url[:90]).pack(anchor="w")
-        quality = tk.StringVar(value=self.quality.get())
-        folder = tk.StringVar(value=self.folder)
+        self.label(win, "Download this file?", 20)
+        self.label(win, url[:140], color=MUTED)
+        folder = [self.folder]
+        where = self.label(win, folder[0])
+        quality = ctk.StringVar(value=self.quality.get())
         if not extra.get("file"):
-            ttk.Combobox(win, textvariable=quality, values=list(QUALITY), state="readonly").pack(anchor="w", pady=6)
-        ttk.Label(win, textvariable=folder).pack(anchor="w", pady=4)
-        row = ttk.Frame(win)
-        row.pack(fill="x", pady=(8, 0))
+            ctk.CTkOptionMenu(win, values=list(QUALITY), variable=quality, fg_color=CARD).pack(pady=6)
+        row = ctk.CTkFrame(win, fg_color="transparent")
+        row.pack(padx=18, pady=12)
+
+        def change():
+            folder[0] = filedialog.askdirectory(parent=win) or folder[0]
+            where.configure(text=folder[0])
 
         def start():
             win.destroy()
-            self.add(url, extra, quality.get(), folder.get())
+            self.add(url, extra, quality.get(), folder[0])
 
-        ttk.Button(row, text="Start download", command=start).pack(side="left")
-        ttk.Button(row, text="Save to...", command=lambda: folder.set(
-            filedialog.askdirectory(parent=win) or folder.get())).pack(side="left", padx=6)
-        ttk.Button(row, text="Cancel", command=win.destroy).pack(side="left")
+        self.button(row, "Start download", start, 140, ACCENT).pack(side="left", padx=4)
+        self.button(row, "Save to...", change).pack(side="left", padx=4)
+        self.button(row, "Cancel", win.destroy).pack(side="left", padx=4)
+
+    def add(self, url, extra=None, quality=None, folder=None):
+        i = uuid.uuid4().hex[:8]
+        self.jobs[i] = {"id": i, "url": url, "quality": quality or self.quality.get(),
+                        "direct": bool(extra and extra.get("file")), "connections": int(self.conns.get()),
+                        "folder": folder or self.folder, "name": url[:80], "status": "Paused", "progress": "0%"}
+        self.extras[i] = extra or {}
+        self.card(i)
+        self.arrange()
+        self.resume(i)
+
+    def busy(self, i):
+        return i in self.threads and self.threads[i].is_alive()
+
+    def resume(self, i):
+        if self.busy(i) or self.jobs[i]["status"] == "Done":
+            return
+        self.stops[i] = threading.Event()
+        self.jobs[i]["status"] = "Waiting"
+        limit = 0 if self.speed.get() == "None" else int(float(self.speed.get()) * 1048576)
+        self.threads[i] = threading.Thread(target=self.work, args=(i, self.stops[i], limit), daemon=True)
+        self.threads[i].start()
+
+    def pause(self, i):
+        if self.busy(i):
+            self.stops[i].set()
+            self.jobs[i]["status"] = "Pausing"
+
+    def toggle(self, i):
+        status = self.jobs[i]["status"]
+        if status == "Done":
+            self.open_path(i)
+        elif status in ("Paused", "Failed"):
+            self.resume(i)
+        else:
+            self.pause(i)
+
+    def open_path(self, i):
+        path = self.jobs[i].get("file")
+        if path and os.path.exists(path):
+            os.startfile(path)
+        else:
+            messagebox.showinfo("Open", "The file is not there any more.")
+
+    def remove(self, i):
+        self.pause(i)
+        self.cards.pop(i)["frame"].destroy()
+        del self.jobs[i]
+
+    def delete_file(self, i):
+        if self.busy(i):
+            return messagebox.showwarning("Delete", "Pause the download first.")
+        if not messagebox.askyesno("Delete", "Permanently delete this file?"):
+            return
+        job, paths = self.jobs[i], []
+        if job.get("file"):
+            paths += [job["file"]] + glob.glob(glob.escape(f"{job['file']}.{i}.part") + "*")
+        if job.get("temp"):
+            paths += [job["temp"], job["temp"] + ".part"]
+        try:
+            for path in paths:
+                if os.path.isfile(path):
+                    os.remove(path)
+        except OSError as e:
+            return messagebox.showerror("Delete", str(e))
+        self.remove(i)
+
+    def menu(self, i):
+        menu = tk.Menu(self.root, tearoff=0, bg=CARD, fg="white", activebackground=ACCENT)
+        job = self.jobs[i]
+        for text, cmd in (("Details", lambda: self.details(i)), ("Open file", lambda: self.open_path(i)),
+                          ("Open folder", lambda: os.startfile(job["folder"])),
+                          ("Copy link", lambda: (self.root.clipboard_clear(), self.root.clipboard_append(job["url"]))),
+                          ("Download again", lambda: self.add(job["url"], {"file": job.get("direct")},
+                                                              job["quality"], job["folder"])),
+                          ("Remove from history", lambda: self.remove(i)),
+                          ("Delete file from PC", lambda: self.delete_file(i))):
+            menu.add_command(label=text, command=cmd)
+        menu.tk_popup(*self.root.winfo_pointerxy())
+
+    # ---------- screens ----------
+    def card(self, i):
+        frame = ctk.CTkFrame(self.list, fg_color=CARD, corner_radius=16)
+        head = ctk.CTkFrame(frame, fg_color="transparent")
+        head.pack(fill="x", padx=14, pady=(10, 0))
+        name = ctk.CTkLabel(head, text="", anchor="w", font=("Segoe UI", 14, "bold"), width=300)
+        name.pack(side="left", fill="x", expand=True)
+        self.button(head, "⋯", lambda: self.menu(i), 36).pack(side="right")
+        action = self.button(head, "Pause", lambda: self.toggle(i), 80)
+        action.pack(side="right", padx=6)
+        bar = ctk.CTkProgressBar(frame, progress_color=ACCENT, height=8)
+        bar.set(0)
+        bar.pack(fill="x", padx=14, pady=8)
+        info = ctk.CTkLabel(frame, text="", text_color=MUTED, anchor="w")
+        info.pack(fill="x", padx=14, pady=(0, 8))
+        for item in (frame, name, info):
+            item.bind("<Double-1>", lambda e: self.details(i))
+        self.cards[i] = {"frame": frame, "name": name, "bar": bar, "info": info, "action": action}
+
+    def arrange(self):
+        view = self.view.get()
+        for c in self.cards.values():
+            c["frame"].pack_forget()
+        for i in reversed(list(self.jobs)):
+            if view == "All" or (self.jobs[i]["status"] == "Done") == (view == "Done"):
+                self.cards[i]["frame"].pack(fill="x", padx=8, pady=6)
 
     def details(self, i):
-        if i not in self.jobs:
-            return
         win = self.window("Download details")
-        name, info = tk.StringVar(), tk.StringVar()
-        ttk.Label(win, textvariable=name, width=62, font=("Segoe UI", 12, "bold")).pack(anchor="w")
-        bar = ttk.Progressbar(win, length=460)
-        bar.pack(pady=10, fill="x")
-        ttk.Label(win, textvariable=info, justify="left").pack(anchor="w")
-        ttk.Label(win, text="Connections").pack(anchor="w", pady=(8, 2))
-        canvas = tk.Canvas(win, width=460, height=66, bg="#171b2e", highlightthickness=0)
-        canvas.pack()
-        row = ttk.Frame(win)
-        row.pack(fill="x", pady=(10, 0))
-        for text, cmd in (("Pause", lambda: self.pause([i])), ("Resume", lambda: self.resume([i])),
-                          ("Open file", lambda: self.open_path(i)),
-                          ("Open folder", lambda: os.startfile(self.jobs[i]["folder"])),
-                          ("Hide", win.destroy)):
-            ttk.Button(row, text=text, command=cmd).pack(side="left", padx=2)
+        name, info = self.label(win, size=16), self.label(win, color=MUTED)
+        canvas = tk.Canvas(win, width=500, height=80, bg=CARD, highlightthickness=0)
+        canvas.pack(padx=18, pady=10)
+        self.button(win, "Pause / Resume", lambda: i in self.jobs and self.toggle(i), 160, ACCENT).pack(pady=(0, 14))
         mb = lambda b: f"{b / 1048576:.1f} MB"
 
         def refresh():
@@ -453,63 +506,39 @@ class App:
                 return
             if i not in self.jobs:
                 return win.destroy()
-            title, progress, speed, status = self.table.item(i, "values")
-            live = self.jobs[i].get("live", {})
+            job = self.jobs[i]
+            live = job.get("live", {})
             done, total = live.get("done", 0), live.get("total", 0)
-            rate = float(str(speed).split()[0]) * 1048576 if speed else 0
-            eta = f"{int((total - done) / rate)} s" if rate and total > done else "-"
-            name.set(str(title)[:60])
-            info.set(f"Status: {status}    Speed: {speed or '-'}    Time left: {eta}\n"
-                     f"Received: {mb(done)} of {mb(total) if total else 'unknown'}\n"
-                     f"Server: {live.get('server', '-')}    Resume/split: {'yes' if live.get('split') else 'not shown'}")
-            try:
-                goal = float(str(progress).rstrip("%"))
-            except ValueError:
-                goal = 0
-            bar["value"] += (goal - bar["value"]) * 0.2
+            rate = number(job.get("speed", "")) * 1048576
+            name.configure(text=job["name"][:70])
+            info.configure(text=f"{job['status']}  {job['progress']}  {job.get('speed', '')}\n"
+                                f"Received {mb(done)} of {mb(total) if total else 'unknown'}\n"
+                                f"Time left: {int((total - done) / rate) if rate and total > done else '-'} s\n"
+                                f"Server: {live.get('server', '-')}")
             canvas.delete("all")
             parts = live.get("parts", [])
             for k, (have, size) in enumerate(parts):
-                x = k * 460 / len(parts)
-                height = 46 * min(have / size, 1) if size else 0
-                canvas.create_rectangle(x + 3, 48 - height, x + 460 / len(parts) - 3, 48, fill="#00d2a0", width=0)
-                canvas.create_text(x + 230 / len(parts), 58, text=str(k + 1), fill="#8b93b8")
-            win.after(100, refresh)
+                x, width = k * 500 / len(parts), 500 / len(parts)
+                height = 60 * min(have / size, 1) if size else 0
+                canvas.create_rectangle(x + 3, 62 - height, x + width - 3, 62, fill=GREEN, width=0)
+                canvas.create_text(x + width / 2, 72, text=str(k + 1), fill=MUTED)
+            win.after(250, refresh)
 
         refresh()
 
-    def open_path(self, i):
-        path = self.jobs[i].get("file")
-        if self.table.set(i, "status") == "Done" and path and os.path.exists(path):
-            os.startfile(path)
+    def complete(self, i):
+        job = self.jobs[i]
+        win = self.window("Download complete")
+        self.label(win, "✅ Download complete", 20, GREEN)
+        self.label(win, job["name"])
+        self.label(win, job["folder"], color=MUTED)
+        row = ctk.CTkFrame(win, fg_color="transparent")
+        row.pack(padx=18, pady=12)
+        self.button(row, "Open", lambda: (self.open_path(i), win.destroy()), 100, ACCENT).pack(side="left", padx=4)
+        self.button(row, "Open folder", lambda: os.startfile(job["folder"]), 110).pack(side="left", padx=4)
+        self.button(row, "Done", win.destroy).pack(side="left", padx=4)
 
-    def resume(self, ids):
-        for i in list(ids):
-            busy = i in self.threads and self.threads[i].is_alive()
-            if busy or self.table.set(i, "status") == "Done":
-                continue
-            self.stops[i] = threading.Event()
-            self.table.set(i, "status", "Waiting")
-            limit = 0 if self.speed.get() == "None" else int(float(self.speed.get()) * 1048576)
-            self.threads[i] = threading.Thread(target=self.work, args=(i, self.stops[i], limit), daemon=True)
-            self.threads[i].start()
-
-    def pause(self, ids):
-        for i in list(ids):
-            if i in self.threads and self.threads[i].is_alive():
-                self.stops[i].set()
-                self.table.set(i, "status", "Pausing")
-
-    def remove(self):
-        for i in self.table.selection():
-            self.pause([i])
-            self.table.delete(i)
-            del self.jobs[i]
-
-    def open_file(self):
-        for i in self.table.selection():
-            self.open_path(i)
-
+    # ---------- background work ----------
     def work(self, i, stop, limit):
         job = self.jobs.get(i)
 
@@ -521,12 +550,15 @@ class App:
                 if stop.is_set():
                     raise Paused()
                 say("Starting")
-                extra = self.cookies.get(i, {})
+                extra = self.extras.get(i, {})
                 if job.get("direct") or os.path.splitext(urlparse(job["url"]).path)[1].lower() in FILES:
                     segmented(job, stop, say, limit, extra)
                 else:
                     video(job, stop, say, limit, extra.get("cookies", ""))
-                say("Done", progress="100%")
+                if job.get("file"):
+                    say("Done", os.path.basename(job["file"]), "100%")
+                else:
+                    say("Done", progress="100%")
             except Paused:
                 say("Paused")
             except Exception as e:
@@ -541,32 +573,60 @@ class App:
             if i is None:
                 messagebox.showerror("Download failed", data)
             elif i in self.jobs:
-                for key, value in data.items():
-                    if value is not None:
-                        self.table.set(i, key, value)
-        self.root.after(300, self.poll)
+                self.jobs[i].update({k: v for k, v in data.items() if v is not None})
+                if data["status"] == "Done":
+                    self.save()
+                    self.arrange()
+                    self.complete(i)
+        self.root.after(250, self.poll)
+
+    def animate(self):
+        speed = 0.0
+        for i, job in self.jobs.items():
+            c, status = self.cards[i], job["status"]
+            goal, now = number(job["progress"]) / 100, c["bar"].get()
+            c["bar"].set(now + (goal - now) * 0.25)
+            c["bar"].configure(progress_color=GREEN if status == "Done" else ACCENT)
+            c["name"].configure(text=job["name"][:60])
+            c["info"].configure(text=f"{status}  •  {job['progress']}  {job.get('speed', '')}")
+            c["action"].configure(text="Open" if status == "Done" else
+                                  "Resume" if status in ("Paused", "Failed") else "Pause")
+            if status == "Downloading":
+                speed += number(job.get("speed", ""))
+        self.total.configure(text=f"↓ {speed:.1f} MB/s")
+        self.root.after(120, self.animate)
 
     def load(self):
         try:
             with open(STATE, encoding="utf-8") as f:
-                for job, values in json.load(f):
+                for entry in json.load(f):
+                    if isinstance(entry, list):  # list saved by the older version
+                        job, v = entry
+                        job.update(name=v[0], progress=v[1], status=v[3])
+                    else:
+                        job = entry
+                    job["speed"] = ""
+                    if job["status"] != "Done":
+                        job["status"] = "Paused"
                     self.jobs[job["id"]] = job
-                    if values[3] != "Done":
-                        values[2], values[3] = "", "Paused"
-                    self.table.insert("", "end", iid=job["id"], values=values)
-        except (OSError, ValueError):
+                    self.card(job["id"])
+        except (OSError, ValueError, KeyError):
             pass
+
+    def save(self):
+        with open(STATE, "w", encoding="utf-8") as f:
+            json.dump([dict(job) for job in self.jobs.values()], f)
 
     def close(self):
         for stop in self.stops.values():
             stop.set()
-        with open(STATE, "w", encoding="utf-8") as f:
-            json.dump([(j, self.table.item(i, "values")) for i, j in self.jobs.items()], f)
+        self.save()
         self.root.destroy()
 
 
 if __name__ == "__main__":
-    root = tk.Tk()
+    ctk.set_appearance_mode("dark")
+    root = ctk.CTk()
     try:
         server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     except OSError:
