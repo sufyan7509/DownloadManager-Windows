@@ -310,11 +310,25 @@ def install_update(app, link):
         try:
             path = os.path.join(tempfile.gettempdir(), "DownloadManager-Setup.exe")
             with urlopen(Request(link, headers=UA), timeout=60) as r, open(path, "wb") as f:
-                while chunk := r.read(1 << 20):
+                total, done = int(r.headers.get("Content-Length") or 0), 0
+                while chunk := r.read(65536):
                     f.write(chunk)
+                    done += len(chunk)
+                    ui.put(("progress", done, total))
+            if total and done != total:
+                raise IOError("The download was incomplete")
             ui.put(("run", path))
         except Exception as e:
-            ui.put(("info", f"Update failed: {e}"))
+            ui.put(("failed", f"Update failed: {e}"))
+
+    if getattr(app, "update_window", None) and app.update_window.winfo_exists():
+        return app.update_window.lift()  # already downloading
+    win = app.update_window = app.window("Updating")
+    app.label(win, "Downloading the update", 18)
+    app.update_bar = ctk.CTkProgressBar(win, width=420, height=14, progress_color=ACCENT)
+    app.update_bar.set(0)
+    app.update_bar.pack(padx=18, pady=10)
+    app.update_text = app.label(win, "Connecting...", color=MUTED)
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -339,6 +353,17 @@ class Extras:
                 if messagebox.askyesno("Update available", f"Version {item[1]} is ready (you have {VERSION}).\n"
                                        "Download and install now? Active downloads will pause."):
                     install_update(self, item[2])
+            elif item[0] == "progress":
+                done, total = item[1], item[2]
+                if self.update_window.winfo_exists():
+                    part = done / total if total else 0
+                    self.update_bar.set(part)
+                    self.update_text.configure(text=f"{part * 100:.0f}%   {done / 1048576:.1f} MB"
+                                                    + (f" of {total / 1048576:.1f} MB" if total else ""))
+            elif item[0] == "failed":
+                if self.update_window.winfo_exists():
+                    self.update_window.destroy()
+                messagebox.showerror("Update", item[1])
             elif item[0] == "run":
                 subprocess.Popen([item[1], "/SILENT"])
                 return self.close()
