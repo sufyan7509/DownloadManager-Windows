@@ -550,6 +550,7 @@ class App(Extras):
         self.card(i)
         self.arrange()
         self.resume(i)
+        self.details(i)
 
     def busy(self, i):
         return i in self.threads and self.threads[i].is_alive()
@@ -648,35 +649,55 @@ class App(Extras):
                 self.cards[i]["frame"].pack(fill="x", padx=8, pady=6)
 
     def details(self, i):
-        win = self.window("Download details")
-        name, info = self.label(win, size=16), self.label(win, color=MUTED)
+        if i not in self.jobs:
+            return
+        win = self.window("Download progress")
+        name = self.label(win, size=16)
+        bar = ctk.CTkProgressBar(win, width=500, height=14, progress_color=ACCENT)
+        bar.set(0)
+        bar.pack(padx=18, pady=8)
+        info = self.label(win, color=MUTED)
+        self.label(win, "Connections", color=MUTED)
         canvas = tk.Canvas(win, width=500, height=80, bg=CARD, highlightthickness=0)
-        canvas.pack(padx=18, pady=10)
-        self.button(win, "Pause / Resume", lambda: i in self.jobs and self.toggle(i), 160, ACCENT).pack(pady=(0, 14))
+        canvas.pack(padx=18, pady=6)
+        row = ctk.CTkFrame(win, fg_color="transparent")
+        row.pack(padx=18, pady=12)
+        for text, cmd in (("Pause", lambda: i in self.jobs and self.pause(i)),
+                          ("Resume", lambda: i in self.jobs and self.resume(i)),
+                          ("Open folder", lambda: i in self.jobs and os.startfile(self.jobs[i]["folder"])),
+                          ("Hide", win.destroy)):
+            self.button(row, text, cmd, 110).pack(side="left", padx=4)
         mb = lambda b: f"{b / 1048576:.1f} MB"
 
         def refresh():
             if not win.winfo_exists():
                 return
-            if i not in self.jobs:
-                return win.destroy()
+            if i not in self.jobs or self.jobs[i]["status"] == "Done":
+                return win.destroy()  # the "Download complete" screen takes over
             job = self.jobs[i]
             live = job.get("live", {})
             done, total = live.get("done", 0), live.get("total", 0)
-            rate = number(job.get("speed", "")) * 1048576
-            name.configure(text=job["name"][:70])
-            info.configure(text=f"{job['status']}  {job['progress']}  {job.get('speed', '')}\n"
-                                f"Received {mb(done)} of {mb(total) if total else 'unknown'}\n"
-                                f"Time left: {int((total - done) / rate) if rate and total > done else '-'} s\n"
-                                f"Server: {live.get('server', '-')}")
+            active = job["status"] == "Downloading"
+            rate = number(job.get("speed", "")) * 1048576 if active else 0
+            left = f"{int((total - done) / rate)} s" if rate and total > done else "-"
+            goal = number(job["progress"]) / 100
+            bar.set(bar.get() + (goal - bar.get()) * 0.3)
+            name.configure(text=job["name"][:60])
+            info.configure(text=f"Status: {job['status']}    {job['progress']}\n"
+                                f"Speed: {job.get('speed') or '-'}    Time left: {left}\n"
+                                f"Received: {mb(done)} of {mb(total) if total else 'unknown'}\n"
+                                f"Server: {live.get('server', '-')}    Split: {'yes' if live.get('split') else 'no'}\n"
+                                f"Saving to: {job['folder']}")
             canvas.delete("all")
             parts = live.get("parts", [])
+            if not parts:
+                canvas.create_text(250, 40, text="Single stream", fill=MUTED)
             for k, (have, size) in enumerate(parts):
                 x, width = k * 500 / len(parts), 500 / len(parts)
                 height = 60 * min(have / size, 1) if size else 0
                 canvas.create_rectangle(x + 3, 62 - height, x + width - 3, 62, fill=GREEN, width=0)
                 canvas.create_text(x + width / 2, 72, text=str(k + 1), fill=MUTED)
-            win.after(250, refresh)
+            win.after(150, refresh)
 
         refresh()
 
