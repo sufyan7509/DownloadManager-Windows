@@ -24,6 +24,7 @@ Source: "dist\DownloadManager\*"; DestDir: "{app}"; Flags: recursesubdirs ignore
 Source: "manifest.json"; DestDir: "{app}\extension"
 Source: "background.js"; DestDir: "{app}\extension"
 Source: "content.js"; DestDir: "{app}\extension"
+Source: "popup.*"; DestDir: "{app}\extension"
 
 [Icons]
 Name: "{group}\My Download Manager"; Filename: "{app}\DownloadManager.exe"
