@@ -22,7 +22,10 @@ QUALITY = {"Best": "bv*+ba/b", "1080p": "bv*[height<=1080]+ba/b[height<=1080]",
 TOOLS = {
     ("ffmpeg.exe", "ffprobe.exe"): "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
     ("deno.exe",): "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"}
-incoming, events = queue.Queue(), queue.Queue()
+incoming, events, ui = queue.Queue(), queue.Queue(), queue.Queue()
+ROOT = os.path.join(os.path.expanduser("~"), "Downloads", "MY DM")
+KINDS = {"Videos": ".mp4 .mkv .avi .mov .webm .flv", "Images": ".jpg .jpeg .png .gif .webp .bmp .svg",
+         "Music": ".mp3 .wav .m4a .flac .aac .ogg"}
 tool_lock = threading.Lock()
 
 
@@ -71,6 +74,10 @@ def segmented(job, stop, say, limit, extra):
         name = match.group(1) if match else unquote(urlparse(url).path.split("/")[-1])
         name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).strip(". ") or "download"
         stem, ext = os.path.splitext(name)
+        if job["folder"] == ROOT:
+            kind = next((k for k, v in KINDS.items() if ext.lower() in v.split()), "Files")
+            job["folder"] = os.path.join(ROOT, kind)
+        os.makedirs(job["folder"], exist_ok=True)
         path, i = os.path.join(job["folder"], name), 1
         while os.path.exists(path):
             path, i = os.path.join(job["folder"], f"{stem} ({i}){ext}"), i + 1
@@ -190,6 +197,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get("Host") != f"127.0.0.1:{PORT}" or self.headers.get("X-DM") != "1":
             return self.send_error(403)
+        if self.path == "/show":
+            ui.put("show")
+            self.send_response(204)
+            return self.end_headers()
         Handler.seen = True
         open(os.path.join(DATA, "extension.ok"), "w").close()
         self.send_response(204)
@@ -226,14 +237,152 @@ def number(text):
         return 0.0
 
 
-class App:
+import subprocess, webbrowser, winreg
+from urllib.parse import quote
+import pystray
+from PIL import Image
+try:
+    from version import VERSION, REPO
+except ImportError:
+    VERSION, REPO = "0.0", ""
+
+HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+RUN = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RELEASES = f"https://github.com/{REPO}/releases/latest"
+
+
+def autostart(on=None):
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN, 0, winreg.KEY_ALL_ACCESS) as key:
+        if on is True:
+            winreg.SetValueEx(key, "MyDM", 0, winreg.REG_SZ, f'"{sys.executable}" --background')
+        elif on is False:
+            try:
+                winreg.DeleteValue(key, "MyDM")
+            except OSError:
+                pass
+        try:
+            winreg.QueryValueEx(key, "MyDM")
+            return True
+        except OSError:
+            return False
+
+
+def start_extras(app):
+    for name in ("Videos", "Images", "Music", "Files"):
+        os.makedirs(os.path.join(ROOT, name), exist_ok=True)
+    mark = os.path.join(DATA, "autostart.ok")
+    if getattr(sys, "frozen", False) and not os.path.exists(mark):
+        autostart(True)
+        open(mark, "w").close()
+    try:
+        app.root.after(300, lambda: app.root.iconbitmap(os.path.join(HERE, "icon.ico")))
+        send = lambda what: (lambda *_: ui.put(what))
+        app.tray = pystray.Icon("MyDM", Image.open(os.path.join(HERE, "logo.png")), "My Download Manager",
+                                pystray.Menu(pystray.MenuItem("Open", send("show"), default=True),
+                                             pystray.MenuItem("Check for updates", send("check")),
+                                             pystray.MenuItem("Exit", send("exit"))))
+        app.tray.run_detached()
+    except Exception:
+        app.tray = None
+
+
+def check_update(manual=False):
+    def run():
+        try:
+            url = f"https://api.github.com/repos/{REPO}/releases/latest"
+            with urlopen(Request(url, headers=UA), timeout=20) as r:
+                data = json.load(r)
+            newest = data["tag_name"].lstrip("v")
+            link = next(a["browser_download_url"] for a in data["assets"] if a["name"].endswith(".exe"))
+            as_tuple = lambda v: tuple(map(int, v.split(".")))
+            if as_tuple(newest) > as_tuple(VERSION):
+                ui.put(("update", newest, link))
+            elif manual:
+                ui.put(("info", "You already have the latest version."))
+        except Exception:
+            if manual:
+                ui.put(("info", "Could not check. The GitHub repository must be public and have a release."))
+    threading.Thread(target=run, daemon=True).start()
+
+
+def install_update(app, link):
+    def run():
+        try:
+            path = os.path.join(tempfile.gettempdir(), "DownloadManager-Setup.exe")
+            with urlopen(Request(link, headers=UA), timeout=60) as r, open(path, "wb") as f:
+                while chunk := r.read(1 << 20):
+                    f.write(chunk)
+            ui.put(("run", path))
+        except Exception as e:
+            ui.put(("info", f"Update failed: {e}"))
+    threading.Thread(target=run, daemon=True).start()
+
+
+class Extras:
+    def show(self):
+        self.root.deiconify()
+        self.root.lift()
+
+    def ui_events(self):
+        while not ui.empty():
+            item = ui.get()
+            if item == "show":
+                self.show()
+            elif item == "check":
+                check_update(True)
+            elif item == "exit":
+                return self.close()
+            elif item[0] == "info":
+                messagebox.showinfo("My Download Manager", item[1])
+            elif item[0] == "update":
+                self.show()
+                if messagebox.askyesno("Update available", f"Version {item[1]} is ready (you have {VERSION}).\n"
+                                       "Download and install now? Active downloads will pause."):
+                    install_update(self, item[2])
+            elif item[0] == "run":
+                subprocess.Popen([item[1], "/SILENT"])
+                return self.close()
+        self.root.after(300, self.ui_events)
+
+    def auto_check(self):
+        check_update()
+        self.root.after(6 * 3600 * 1000, self.auto_check)
+
+    def share(self):
+        text = "Try My Download Manager: " + RELEASES
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        webbrowser.open("https://wa.me/?text=" + quote(text))
+
+    def about(self):
+        win = self.window("About")
+        try:
+            logo = ctk.CTkImage(Image.open(os.path.join(HERE, "logo.png")), size=(96, 96))
+            ctk.CTkLabel(win, image=logo, text="").pack(pady=(16, 4))
+        except OSError:
+            pass
+        self.label(win, f"My Download Manager  v{VERSION}", 20)
+        self.label(win, "Developer: Sufyan Rajput", 15)
+        self.label(win, "WhatsApp: 03406738611\nEmail: sufyanrana7509@gmail.com", color=MUTED)
+        on = ctk.BooleanVar(value=autostart())
+        ctk.CTkSwitch(win, text="Start with Windows", variable=on, progress_color=ACCENT,
+                      command=lambda: autostart(on.get())).pack(pady=8)
+        row = ctk.CTkFrame(win, fg_color="transparent")
+        row.pack(padx=18, pady=12)
+        for text, cmd in (("WhatsApp", lambda: webbrowser.open("https://wa.me/923406738611")),
+                          ("Email", lambda: webbrowser.open("mailto:sufyanrana7509@gmail.com")),
+                          ("Check for updates", lambda: check_update(True)), ("Share app", self.share)):
+            self.button(row, text, cmd, 110).pack(side="left", padx=4)
+
+
+class App(Extras):
     def __init__(self, root):
         self.root = root
         root.title("My Download Manager")
         root.geometry("980x620")
         root.configure(fg_color=BG)
         self.jobs, self.stops, self.threads, self.extras, self.cards = {}, {}, {}, {}, {}
-        self.folder = os.path.join(os.path.expanduser("~"), "Downloads")
+        self.folder = ROOT
         self.slots = threading.Semaphore(3)
         self.guide_window = None
 
@@ -247,7 +396,8 @@ class App:
         for text, cmd in (("Pause all", lambda: [self.pause(i) for i in self.jobs]),
                           ("Resume all", lambda: [self.resume(i) for i in self.jobs]),
                           ("Save folder", self.choose), ("Browser extension", self.guide),
-                          ("Exit", self.close)):
+                          ("About & updates", self.about), ("Share app", self.share),
+                          ("Exit app", self.close)):
             self.button(side, text, cmd, 150).pack(pady=5, padx=16)
         self.total = ctk.CTkLabel(side, text="", text_color=MUTED)
         self.total.pack(side="bottom", pady=14)
@@ -270,9 +420,13 @@ class App:
         self.arrange()
         self.poll()
         self.animate()
-        root.protocol("WM_DELETE_WINDOW", root.iconify)
+        start_extras(self)
+        hide = root.withdraw if self.tray else root.iconify
+        root.protocol("WM_DELETE_WINDOW", hide)
+        self.ui_events()
+        root.after(5000, self.auto_check)
         if "--background" in sys.argv:
-            root.iconify()
+            hide()
         elif not Handler.seen:
             root.after(900, self.guide)
 
@@ -554,6 +708,8 @@ class App:
                 if job.get("direct") or os.path.splitext(urlparse(job["url"]).path)[1].lower() in FILES:
                     segmented(job, stop, say, limit, extra)
                 else:
+                    if job["folder"] == ROOT:
+                        job["folder"] = os.path.join(ROOT, "Music" if job["quality"] == "Audio MP3" else "Videos")
                     video(job, stop, say, limit, extra.get("cookies", ""))
                 if job.get("file"):
                     say("Done", os.path.basename(job["file"]), "100%")
@@ -621,6 +777,8 @@ class App:
         for stop in self.stops.values():
             stop.set()
         self.save()
+        if self.tray:
+            self.tray.stop()
         self.root.destroy()
 
 
@@ -630,7 +788,10 @@ if __name__ == "__main__":
     try:
         server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     except OSError:
-        messagebox.showerror("Error", "The app is already open.")
+        try:
+            urlopen(Request(f"http://127.0.0.1:{PORT}/show", headers={"X-DM": "1"}), timeout=3)
+        except OSError:
+            messagebox.showerror("Error", "The app is already open.")
         sys.exit()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     App(root)

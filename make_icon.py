@@ -1,8 +1,21 @@
 from PIL import Image, ImageDraw
-im = Image.new("RGBA", (256, 256))
+S = 1024
+grad = Image.new("RGB", (S, S))
+g = ImageDraw.Draw(grad)
+a, b = (124, 92, 255), (33, 212, 163)
+for y in range(S):
+    g.line((0, y, S, y), fill=tuple(int(a[k] + (b[k] - a[k]) * y / S) for k in range(3)))
+mask = Image.new("L", (S, S))
+ImageDraw.Draw(mask).rounded_rectangle((32, 32, S - 32, S - 32), 230, fill=255)
+im = Image.new("RGBA", (S, S))
+im.paste(grad, (0, 0), mask)
 d = ImageDraw.Draw(im)
-d.ellipse((8, 8, 248, 248), fill="#2f6fed")
-d.rectangle((108, 55, 148, 140), fill="white")
-d.polygon([(70, 125), (186, 125), (128, 190)], fill="white")
-d.rectangle((70, 200, 186, 215), fill="white")
+d.line((512, 210, 512, 600), fill="white", width=110)
+d.line((330, 450, 512, 630, 694, 450), fill="white", width=110, joint="curve")
+for x, y in ((512, 210), (330, 450), (694, 450)):
+    d.ellipse((x - 55, y - 55, x + 55, y + 55), fill="white")
+d.rounded_rectangle((250, 730, 774, 820), 45, fill="white")
+im = im.resize((256, 256), Image.LANCZOS)
 im.save("icon.ico")
+im.save("logo.png")
+im.resize((128, 128), Image.LANCZOS).save("icon128.png")
