@@ -4,6 +4,8 @@ on:
     workflows: ["Unzip source"]
     types: [completed]
   workflow_dispatch:
+permissions:
+  contents: write
 jobs:
   build:
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
@@ -15,6 +17,8 @@ jobs:
           python-version: "3.12"
       - name: Build
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: ./build.ps1
       - uses: actions/upload-artifact@v4
         with:
