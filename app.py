@@ -773,35 +773,40 @@ class App(Extras):
         if i not in self.jobs:
             return
         win = self.window("Downloading")
-        body = ctk.CTkScrollableFrame(win, width=500, height=580, fg_color=BG)
-        body.pack(fill="both", expand=True)
-        title, name = self.label(body, size=22), self.label(body, size=14)
-        bar = ctk.CTkProgressBar(body, width=464, height=14, progress_color=ACCENT, fg_color=TRACK)
+        body = ctk.CTkFrame(win, fg_color="transparent")
+        body.pack(fill="x", pady=(8, 0))
+        line = lambda size=12, color=MUTED: ctk.CTkLabel(body, text="", font=("Segoe UI", size), height=18,
+                                                         text_color=color, anchor="w", width=560)
+        title, name = line(18, TEXT), line(13, TEXT)
+        title.pack(padx=14)
+        name.pack(padx=14)
+        bar = ctk.CTkProgressBar(body, width=560, height=12, progress_color=ACCENT, fg_color=TRACK)
         bar.set(0)
-        bar.pack(padx=18, pady=10)
+        bar.pack(padx=14, pady=6)
         grid = ctk.CTkFrame(body, fg_color="transparent")
-        grid.pack(padx=14)
+        grid.pack(padx=12)
         fields = ("Status", "File size", "Downloaded", "Remaining", "Speed", "Average speed", "Time left",
                   "Time spent", "File type", "Category / quality", "Server", "Resume support", "Added", "Source")
         values = {}
         for k, text in enumerate(fields):
-            box = ctk.CTkFrame(grid, fg_color=CARD, corner_radius=8)
-            box.grid(row=k // 2, column=k % 2, padx=4, pady=3, sticky="nsew")
-            ctk.CTkLabel(box, text=text, text_color=MUTED, width=204, anchor="w", height=18).pack(padx=12, pady=(5, 0))
-            values[text] = ctk.CTkLabel(box, text="-", font=("Segoe UI", 13, "bold"), width=204,
-                                        anchor="w", height=20)
-            values[text].pack(padx=12, pady=(0, 5))
-        where, link = self.label(body, color=MUTED), self.label(body, color=MUTED)
-        count = self.label(body, size=14)
-        canvas = tk.Canvas(body, width=464, height=28, bg=BG, highlightthickness=0)
-        canvas.pack(padx=18)
-        each = self.label(body, color=MUTED)
+            box = ctk.CTkFrame(grid, fg_color=CARD, corner_radius=6)
+            box.grid(row=k // 4, column=k % 4, padx=2, pady=2, sticky="nsew")
+            ctk.CTkLabel(box, text=text, text_color=MUTED, width=124, height=15, anchor="w",
+                         font=("Segoe UI", 11)).pack(padx=8, pady=(3, 0))
+            values[text] = ctk.CTkLabel(box, text="-", width=124, height=17, anchor="w",
+                                        font=("Segoe UI", 12, "bold"))
+            values[text].pack(padx=8, pady=(0, 4))
+        where, link, count = line(), line(), line(12, TEXT)
+        for item in (where, link, count):
+            item.pack(padx=14)
+        canvas = tk.Canvas(body, width=560, height=82, bg=BG, highlightthickness=0)
+        canvas.pack(padx=14)
         after = ctk.BooleanVar(value=self.jobs[i].get("open_after", False))
         ctk.CTkCheckBox(body, text="Open file when finished", variable=after, fg_color=ACCENT,
                         command=lambda: i in self.jobs and self.jobs[i].update(open_after=after.get())
-                        ).pack(anchor="w", padx=18, pady=10)
+                        ).pack(anchor="w", padx=14, pady=4)
         row = ctk.CTkFrame(win, fg_color="transparent")
-        row.pack(padx=12, pady=10)
+        row.pack(padx=12, pady=(4, 10))
 
         def copy():
             if i in self.jobs:
@@ -842,26 +847,27 @@ class App(Extras):
                     "Resume support": ("Yes" if live.get("split") else "No") if direct else "Site dependent",
                     "Added": job.get("added", "-"), "Source": host}
             for key, text in info.items():
-                values[key].configure(text=str(text)[:30])
+                values[key].configure(text=str(text)[:19])
             title.configure(text=f"{job['status']} {job['progress']}")
-            name.configure(text=job["name"][:120])
-            where.configure(text=f"Saving to: {job.get('file') or job['folder']}")
-            link.configure(text=f"Link: {job['url'][:160]}")
+            name.configure(text=job["name"][:75])
+            where.configure(text=f"Saving to: {job.get('file') or job['folder']}"[-85:])
+            link.configure(text=f"Link: {job['url']}"[:85])
             goal = number(job["progress"]) / 100
             bar.set(bar.get() + (goal - bar.get()) * 0.3)
             count.configure(text=f"{len(parts)} connections" if parts else "Single stream")
             action.configure(text="Resume" if job["status"] in ("Paused", "Failed") else "Pause")
             canvas.delete("all")
-            lines = []
             for k, (have, size) in enumerate(parts):
-                x, width = k * 464 / len(parts), 464 / len(parts)
+                width = 560 / len(parts)
+                x, middle = k * width, k * width + width / 2
                 share = min(have / size, 1) if size else 0
-                canvas.create_rectangle(x, 0, x + width - 3, 28, fill=TRACK, width=0)
+                canvas.create_rectangle(x + 3, 2, x + width - 3, 48, fill=TRACK, width=0)
                 if share:
-                    canvas.create_rectangle(x, 0, x + (width - 3) * share, 28, fill=ACCENT, width=0)
-                state = "finished" if share >= 1 else "receiving" if rate else "waiting"
-                lines.append(f"#{k + 1}:  {mb(have)} of {mb(size) if size else '?'}  ({share * 100:.0f}%)  {state}")
-            each.configure(text="\n".join(lines))
+                    canvas.create_rectangle(x + 3, 48 - 46 * share, x + width - 3, 48, fill=ACCENT, width=0)
+                small = ("Segoe UI", 8 if len(parts) > 8 else 9)
+                canvas.create_text(middle, 58, text=f"{share * 100:.0f}%", fill=TEXT, font=small)
+                if len(parts) <= 8:
+                    canvas.create_text(middle, 72, text=f"#{k + 1}  {have / 1048576:.1f} MB", fill=MUTED, font=small)
             win.after(250, refresh)
 
         refresh()
