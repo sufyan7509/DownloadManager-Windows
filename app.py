@@ -1,4 +1,4 @@
-import glob, shutil, json, os, queue, re, sys, tempfile, threading, time, uuid, zipfile
+import ctypes, glob, shutil, json, os, queue, re, sys, tempfile, threading, time, uuid, zipfile
 import tkinter as tk
 from tkinter import filedialog, messagebox
 import customtkinter as ctk
@@ -305,19 +305,19 @@ def start_extras(app):
 def check_update(manual=False):
     def run():
         try:
-            url = f"https://api.github.com/repos/{REPO}/releases/latest"
-            with urlopen(Request(url, headers=UA), timeout=20) as r:
-                data = json.load(r)
-            newest = data["tag_name"].lstrip("v")
-            link = next(a["browser_download_url"] for a in data["assets"] if a["name"].endswith(".exe"))
+            with urlopen(Request(RELEASES, headers=UA), timeout=20) as r:
+                tag = r.geturl().rstrip("/").split("/")[-1]
+            newest = tag.lstrip("v")
             as_tuple = lambda v: tuple(map(int, v.split(".")))
+            if not newest.startswith("4."):
+                raise ValueError(f"the latest release is '{tag}', not a Windows build")
             if as_tuple(newest) > as_tuple(VERSION):
-                ui.put(("update", newest, link))
+                ui.put(("update", newest, f"https://github.com/{REPO}/releases/download/{tag}/DownloadManager-Setup.exe"))
             elif manual:
                 ui.put(("info", "You already have the latest version."))
-        except Exception:
+        except Exception as e:
             if manual:
-                ui.put(("info", "Could not check. The GitHub repository must be public and have a release."))
+                ui.put(("info", f"Could not check for updates.\nReason: {e}"))
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -381,6 +381,9 @@ class Extras:
     def show(self):
         self.root.deiconify()
         self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.after(300, lambda: self.root.attributes("-topmost", False))
+        self.root.focus_force()
 
     def ui_events(self):
         while not ui.empty():
@@ -445,11 +448,23 @@ class Extras:
             self.button(row, text, cmd, 110).pack(side="left", padx=4)
 
 
+def already_running():
+    if os.name != "nt":
+        return False
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    already_running.handle = kernel.CreateMutexW(None, False, "Local\\MyDownloadManager")
+    return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+
+
+class Server(ThreadingHTTPServer):
+    allow_reuse_address = False  # Windows would otherwise let two copies share the port
+
+
 class App(Extras):
     def __init__(self, root):
         self.root = root
         root.title("My Download Manager")
-        root.geometry("980x620")
+        root.geometry("1060x700")
         root.configure(fg_color=BG)
         self.jobs, self.stops, self.threads, self.extras, self.cards = {}, {}, {}, {}, {}
         self.folder = ROOT
@@ -467,7 +482,8 @@ class App(Extras):
             self.nav[name].pack(padx=12, pady=2)
         self.button(side, "Exit app", self.close, 196).pack(side="bottom", pady=16)
 
-        main = ctk.CTkFrame(root, fg_color="transparent")
+        main = self.main = ctk.CTkFrame(root, fg_color="transparent")
+        self.page, self.page_title = None, ""
         main.pack(side="left", fill="both", expand=True, padx=16, pady=16)
         top = ctk.CTkFrame(main, fg_color="transparent")
         top.pack(fill="x", padx=8)
@@ -506,6 +522,7 @@ class App(Extras):
                              border_width=0 if primary else 1, font=("Segoe UI", 13, "bold"))
 
     def show_view(self, name):
+        self.close_page()
         self.view = name
         self.title.configure(text=name)
         self.arrange()
@@ -524,13 +541,25 @@ class App(Extras):
             self.button(win, text, cmd, 220).pack(padx=18, pady=4)
 
     def window(self, title):
-        win = ctk.CTkToplevel(self.root)
-        win.title(title)
-        win.configure(fg_color=BG)
-        win.resizable(False, False)
-        win.attributes("-topmost", True)
-        win.after(900, lambda: win.winfo_exists() and win.attributes("-topmost", False))
-        return win
+        """A screen inside the main window, with a Back button."""
+        self.close_page()
+        self.show()
+        self.main.pack_forget()
+        page = ctk.CTkFrame(self.root, fg_color="transparent")
+        page.pack(side="left", fill="both", expand=True, padx=16, pady=16)
+        self.page, self.page_title = page, title
+        self.button(page, "← Back", self.close_page).pack(anchor="w", padx=8)
+        inner = ctk.CTkScrollableFrame(page, fg_color="transparent")
+        inner.pack(fill="both", expand=True)
+        inner.destroy = lambda: self.close_page(page)
+        return inner
+
+    def close_page(self, page=None):
+        if not self.page or (page and page is not self.page):
+            return
+        old, self.page, self.page_title = self.page, None, ""
+        old.destroy()
+        self.main.pack(side="left", fill="both", expand=True, padx=16, pady=16)
 
     def label(self, parent, text="", size=13, color="white"):
         item = ctk.CTkLabel(parent, text=text, font=("Segoe UI", size), text_color=TEXT if color == "white" else color,
@@ -916,7 +945,7 @@ class App(Extras):
                 events.put((None, str(e)[:600]))
 
     def poll(self):
-        while not incoming.empty():
+        while not incoming.empty() and self.page_title != "Add download":
             self.ask(*incoming.get())
         while not events.empty():
             i, data = events.get()
@@ -929,7 +958,8 @@ class App(Extras):
                 if data["status"] == "Done":
                     self.save()
                     self.arrange()
-                    self.complete(i)
+                    if self.page_title != "Add download":
+                        self.complete(i)
         self.root.after(250, self.poll)
 
     def animate(self):
@@ -988,12 +1018,14 @@ if __name__ == "__main__":
     ctk.set_appearance_mode("light")
     root = ctk.CTk()
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+        if already_running():
+            raise OSError("running")
+        server = Server(("127.0.0.1", PORT), Handler)
     except OSError:
         try:
             urlopen(Request(f"http://127.0.0.1:{PORT}/show", headers={"X-DM": "1"}), timeout=3)
         except OSError:
-            messagebox.showerror("Error", "The app is already open.")
+            messagebox.showinfo("My Download Manager", "The app is already running. Look in the system tray.")
         sys.exit()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     App(root)
