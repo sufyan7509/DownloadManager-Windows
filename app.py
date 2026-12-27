@@ -541,7 +541,16 @@ class App(Extras):
             self.button(win, text, cmd, 220).pack(padx=18, pady=4)
 
     def window(self, title):
-        """A screen inside the main window, with a Back button."""
+        """Download boxes are separate windows; other screens stay in the main window."""
+        if title in ("Add download", "Downloading", "Download complete"):
+            win = ctk.CTkToplevel(self.root)
+            win.title(title)
+            win.configure(fg_color=BG)
+            win.resizable(False, False)
+            win.attributes("-topmost", True)
+            win.after(900, lambda: win.winfo_exists() and win.attributes("-topmost", False))
+            win.after(250, lambda: win.winfo_exists() and win.focus_force())
+            return win
         self.close_page()
         self.show()
         self.main.pack_forget()
